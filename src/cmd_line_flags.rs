@@ -4,10 +4,11 @@ use std::{collections::HashMap, format};
 
 use crate::error_handling::{ArduintErr, ErrorKind};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompilerMode {
   Run,
   Lex,
+  Unset,
 }
 
 pub struct CmdFlags {
@@ -29,7 +30,7 @@ impl CmdFlags {
       lsp_mode: false,
       path: None,
       com_port: None,
-      mode: CompilerMode::Run,
+      mode: CompilerMode::Unset,
     }
   }
 }
@@ -69,10 +70,6 @@ fn set_com_port(flags: &mut CmdFlags, _: String, args: &mut Args) -> Result<(), 
     }
   }
 }
-fn set_mode_lex(flags: &mut CmdFlags, _: String, _: &mut Args) -> Result<(), ArduintErr> {
-  flags.mode = CompilerMode::Lex;
-  Ok(())
-}
 
 type ArgHandler = fn(&mut CmdFlags, String, &mut Args) -> Result<(), ArduintErr>;
 
@@ -87,7 +84,6 @@ pub fn get_cmd_flags(mut args: Args) -> Result<(), ArduintErr> {
     ("-dp".into(), enable_dp as ArgHandler),
     ("-dv".into(), enable_dv as ArgHandler),
     ("-p".into(), set_com_port as ArgHandler),
-    ("-ml".into(), set_mode_lex as ArgHandler),
   ]);
 
   // Loop through the argument list, setting the appropriate flags
@@ -95,6 +91,13 @@ pub fn get_cmd_flags(mut args: Args) -> Result<(), ArduintErr> {
   while let Some(arg) = args.next() {
     // Set the file name
     if !arg.starts_with("-") {
+      if flags.mode != CompilerMode::Unset && arg == "run" {
+        flags.mode = CompilerMode::Run;
+        continue;
+      } else if flags.mode != CompilerMode::Unset && arg == "lex" {
+        flags.mode = CompilerMode::Lex;
+        continue;
+      }
       set_path(&mut flags, arg, &mut args)?;
       continue;
     }

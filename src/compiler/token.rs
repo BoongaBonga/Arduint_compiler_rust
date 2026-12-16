@@ -84,7 +84,7 @@ const LEXEMES: [&str; 76] = [
 ];
 
 #[repr(usize)]
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TokenKind {
   Identifier,
   Number,

@@ -172,10 +172,11 @@ pub enum TokenKind {
   AndAnd,
   OrOr,
   Newline,
-  Error,
+  /*Error,*/
   Eof,
 }
 
+#[derive(Debug, Clone)]
 pub struct Token {
   pub kind: TokenKind,
   pub lexeme: String,
@@ -186,18 +187,14 @@ pub struct Token {
 
 impl Token {
   pub fn print(&self) -> String {
-    let kind = LEXEMES
-      .get(self.kind as usize)
-      .copied()
-      .unwrap_or("UNKNOWN");
+    let kind = LEXEMES.get(self.kind as usize).copied().unwrap_or("UNKNOWN");
 
-    return format!(
-      "{kind} {:?} at {}:{} (length {})",
-      self.lexeme,
-      self.line + 1,
-      self.col + 1,
-      self.length
-    );
+    match self.kind {
+      TokenKind::Identifier | TokenKind::Number | TokenKind::String => {
+        return format!("{kind} '{}'", self.lexeme);
+      }
+      _ => format!("{kind}"),
+    }
   }
 }
 
@@ -207,14 +204,9 @@ mod tests {
 
   #[test]
   fn print_formats_token_kind_lexeme_and_location() {
-    let token = Token {
-      kind: TokenKind::Identifier,
-      lexeme: "led".into(),
-      line: 2,
-      col: 4,
-      length: 3,
-    };
+    let token =
+      Token { kind: TokenKind::Identifier, lexeme: "led".into(), line: 2, col: 4, length: 3 };
 
-    assert_eq!(token.print(), "IDENTIFIER \"led\" at 3:5 (length 3)");
+    assert_eq!(token.print(), "IDENTIFIER 'led'");
   }
 }

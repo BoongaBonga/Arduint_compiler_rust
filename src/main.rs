@@ -7,6 +7,7 @@ use std::{env, fs, process::ExitCode};
 
 use crate::cmd_line_flags::*;
 use crate::compiler::scanner::{ScanOutput, Scanner};
+use crate::compiler::token::TokenKind;
 use crate::error_handling::{ArduintErr, ErrorKind, exit_with_error, print_cli_errors};
 use crate::lsp::start_lsp;
 
@@ -17,11 +18,7 @@ fn main() -> ExitCode {
   }
 
   let Some(cmd_flags) = CMD_FLAGS.get() else {
-    let err = ArduintErr::new(
-      ErrorKind::Cli,
-      "Command-line arguments were not initialized.",
-      None,
-    );
+    let err = ArduintErr::new(ErrorKind::Cli, "Command-line arguments were not initialized.", None);
     return exit_with_error(&err);
   };
 
@@ -38,11 +35,8 @@ fn main() -> ExitCode {
   let source = match fs::read_to_string(path) {
     Ok(source) => source,
     Err(error) => {
-      let err = ArduintErr::new(
-        ErrorKind::Cli,
-        format!("Could not read '{}': {error}", path),
-        None,
-      );
+      let err =
+        ArduintErr::new(ErrorKind::Cli, format!("Could not read '{}': {error}", path), None);
       return exit_with_error(&err);
     }
   };
@@ -50,7 +44,12 @@ fn main() -> ExitCode {
   let output: ScanOutput = process_source(&source);
   if cmd_flags.debug_scanner {
     for token in &output.tokens {
-      println!("{}", token.print());
+      print!("[{}", token.print());
+      if token.kind == TokenKind::Newline {
+        print!("]\n");
+      } else {
+        print!("] ");
+      }
     }
   }
 

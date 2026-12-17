@@ -5,6 +5,8 @@ use crate::{
   error_handling::{ArduintErr, ErrorKind, Span},
 };
 
+const SAFE_PEEK_MSG: &str = "Peek should succeed while not at end.";
+
 pub struct ScanOutput {
   pub tokens: Vec<Token>,
   pub errors: Vec<ArduintErr>,
@@ -12,15 +14,15 @@ pub struct ScanOutput {
 
 /// Scanner must live as long as source str
 pub struct Scanner<'a> {
-  tokens: Vec<Token>,
-  definitions: HashMap<String, Vec<Token>>,
-  source: &'a str,
+  pub tokens: Vec<Token>,
+  pub definitions: HashMap<String, Vec<Token>>,
+  pub source: &'a str,
   start: usize,
   current: usize,
   line: u32,
   col_start: u32,
   col_current: u32,
-  had_error: bool,
+  pub had_error: bool,
 }
 
 impl<'a> Scanner<'a> {
@@ -41,9 +43,9 @@ impl<'a> Scanner<'a> {
   fn is_at_end(&self) -> bool {
     self.current >= self.source.len()
   }
-  fn is_before_end(&self) -> bool {
+  /*fn is_before_end(&self) -> bool {
     self.current + 1 >= self.source.len()
-  }
+  }*/
 
   fn advance(&mut self) -> Option<char> {
     if self.source[self.current..].starts_with("\r\n") {
@@ -146,24 +148,17 @@ impl<'a> Scanner<'a> {
     Err(ArduintErr::new(
       ErrorKind::Compile,
       "Unterminated block comment.",
-      Some(Span::new(
-        start_line,
-        self.col_start,
-        self.line,
-        self.col_current,
-      )),
+      Some(Span::new(start_line, self.col_start, self.line, self.col_current)),
     ))
   }
 
   fn skip_whitespace(&mut self) -> Result<(), ArduintErr> {
     while !self.is_at_end() {
-      let c: char = self
-        .peek()
-        .expect("skip_whitespace: Peek should succeed while not at end.");
+      let c: char = self.peek().expect(SAFE_PEEK_MSG);
 
       match c {
         // Spaces, tabs
-        ' ' | '\r' | '\t' => {
+        ' ' | '\t' => {
           self.advance();
         }
         // Comments
@@ -184,6 +179,17 @@ impl<'a> Scanner<'a> {
     Ok(())
   }
 
+  /*fn error_and_skip_to_newline(&mut self, message: String) {
+    let token: Token = self.error_token(message);
+    self.tokens.push(token);
+    while !self.is_at_end() {
+      let last: char = self.advance().expect(SAFE_PEEK_MSG);
+      if last == '\n' {
+        break;
+      }
+    }
+  }*/
+
   fn make_token(&mut self, kind: TokenKind) -> Token {
     Token {
       kind,
@@ -198,64 +204,247 @@ impl<'a> Scanner<'a> {
     self.make_token(kind)
   }
 
-  fn errorToken(&mut self, message: String) -> Token {
+  /*fn error_token(&mut self, message: String) -> Token {
     let length: u32 = message.len() as u32;
-    Token {
-      kind: TokenKind::Error,
-      lexeme: message,
-      line: self.line,
-      col: self.col_start,
-      length,
+    Token { kind: TokenKind::Error, lexeme: message, line: self.line, col: self.col_start, length }
+  }*/
+
+  fn define_statement(&mut self) -> Result<(), ArduintErr> {
+    self.skip_whitespace()?;
+
+    if self.is_at_end()
+      || (!self.peek().expect(SAFE_PEEK_MSG).is_alphabetic()
+        && '_' != self.peek().expect(SAFE_PEEK_MSG))
+    {
+      return Err(ArduintErr::new(
+        ErrorKind::Compile,
+        "Expect definition name after 'define'.",
+        Some(self.current_lexeme_span()),
+      ));
     }
+    let name_token: Token = self.identifier()?;
+
+    // It cannot be a reserved keyword
+    if name_token.kind != TokenKind::Identifier {
+      return Err(ArduintErr::new(
+        ErrorKind::Compile,
+        "Expect definition name after 'define'.",
+        Some(Span::from(name_token)),
+      ));
+    }
+
+    // Secondly, consume the 'as'
+    self.skip_whitespace()?;
+    if self.is_at_end() || !self.peek().expect(SAFE_PEEK_MSG).is_alphabetic() {
+      return Err(ArduintErr::new(
+        ErrorKind::Compile,
+        "Expect 'as' after definition name.",
+        Some(self.current_lexeme_span()),
+      ));
+    }
+
+    let as_token: Token = self.identifier()?;
+    if as_token.kind != TokenKind::As {
+      return Err(ArduintErr::new(
+        ErrorKind::Compile,
+        "Expect 'as' after definition name.",
+        Some(as_token.into()),
+      ));
+    }
+
+    // Scan the actual definition
+    let mut definition: Vec<Token> = Vec::new();
+    loop {
+      // Consume a token
+      if matches!(self.peek(), Some('\n' | '\r')) {
+        self.scan_token()?;
+        break;
+      }
+      self.skip_whitespace()?;
+      let token: Token = self.scan_token()?;
+
+      // Check if it is important
+      match token.kind {
+        TokenKind::Newline | TokenKind::Eof => break,
+        TokenKind::Backslash => {
+          // Try consuming a newline
+          if self.is_at_end() {
+            return Err(ArduintErr::new(
+              ErrorKind::Compile,
+              "Expect a newline after a '\\'.",
+              Some(token.into()),
+            ));
+          }
+          let c: char = self.advance().expect(SAFE_PEEK_MSG);
+          if c == '\n' {
+            continue;
+          } else {
+            return Err(ArduintErr::new(
+              ErrorKind::Compile,
+              "Expect a newline after a '\\'.",
+              Some(token.into()),
+            ));
+          }
+        }
+        TokenKind::Identifier => {
+          // Check if the identifier is a definition
+          let local_definition: Option<&Vec<Token>> = self.definitions.get(&token.lexeme);
+          match local_definition {
+            None => (),
+            Some(loc_def) => {
+              // Insert the definition into this definition
+              definition.extend(loc_def.iter().cloned());
+              continue; // Don't insert this definition's name
+            }
+          }
+        }
+        _ => (),
+      }
+
+      // And now push the token
+      definition.push(token);
+    }
+
+    // And finally don't forget to register the definition
+    self.definitions.insert(name_token.lexeme, definition);
+
+    Ok(())
   }
 
   fn check_keyword(&self, start: usize, rest: &str, kind: TokenKind) -> TokenKind {
     let lexeme = &self.current_lexeme()[start..];
-    if lexeme.len() == rest.len() && lexeme == rest {
-      kind
-    } else {
-      TokenKind::Identifier
-    }
+    if lexeme.len() == rest.len() && lexeme == rest { kind } else { TokenKind::Identifier }
   }
 
-  fn identifier_type(&mut self) -> TokenKind {
+  fn identifier_type(&mut self) -> Result<TokenKind, ArduintErr> {
     let current: &str = self.current_lexeme();
     let length: usize = current.len();
     let mut lexeme: std::str::Chars<'_> = current.chars();
+    let c: char = lexeme.next().expect("Tried getting id_type of empty identifier.");
 
-    match lexeme
-      .next()
-      .expect("Tried getting id_type of empty identifier.")
-    {
+    match c {
       'A' | 'a' => {
         // If it's just A, scan it like an Analog token. (it might follow an expr)
         let Some(n) = lexeme.next() else {
-          return TokenKind::Analog;
+          return if c == 'A' { Ok(TokenKind::Analog) } else { Ok(TokenKind::Identifier) };
         };
         // If the rest is not a number, scan it like a normal identifier
-        if !n.is_ascii_digit() {
+        if c == 'a' || !n.is_ascii_digit() {
           match length {
-            3 => self.check_keyword(1, "nd", TokenKind::And),
-            _ => self.check_keyword(1, "s", TokenKind::As),
+            3 => Ok(self.check_keyword(1, "nd", TokenKind::And)),
+            _ => Ok(self.check_keyword(1, "s", TokenKind::As)),
           }
         } else {
           // We go back to the start of the lexeme + 1 and continue scanning from there
           self.current = self.start + 1;
           self.col_current = self.col_start + 1;
-          TokenKind::Analog
+          Ok(TokenKind::Analog)
         }
       }
 
-      _ => TokenKind::Identifier,
+      'B' | 'b' => Ok(self.check_keyword(1, "reak", TokenKind::Break)),
+      'C' | 'c' => {
+        if length == 8 {
+          Ok(self.check_keyword(1, "ontinue", TokenKind::Continue))
+        } else {
+          Ok(self.check_keyword(1, "ase", TokenKind::Case))
+        }
+      }
+      'D' | 'd' => match length {
+        6 => {
+          let kind: TokenKind = self.check_keyword(1, "efine", TokenKind::Define);
+          if kind != TokenKind::Define {
+            Ok(kind)
+          } else {
+            self.define_statement()?;
+            self.skip_whitespace()?;
+            Ok(TokenKind::Newline)
+          }
+        }
+        7 => Ok(self.check_keyword(1, "efault", TokenKind::Default)),
+        5 => Ok(self.check_keyword(1, "elay", TokenKind::Delay)),
+        _ => Ok(self.check_keyword(1, "o", TokenKind::Do)),
+      },
+      'E' | 'e' => {
+        if length == 4 {
+          Ok(self.check_keyword(1, "lse", TokenKind::Else))
+        } else {
+          Ok(self.check_keyword(1, "quals", TokenKind::EqualsEquals))
+        }
+      }
+      'F' | 'f' => match length {
+        8 => Ok(self.check_keyword(1, "unction", TokenKind::Function)),
+        5 => Ok(self.check_keyword(1, "alse", TokenKind::False)),
+        _ => Ok(self.check_keyword(1, "or", TokenKind::For)),
+      },
+      'H' | 'h' => {
+        if length == 1 {
+          if c == 'h' { Ok(TokenKind::Hours) } else { Ok(TokenKind::Identifier) }
+        } else {
+          Ok(self.check_keyword(1, "IGH", TokenKind::True))
+        }
+      }
+      'I' | 'i' => Ok(self.check_keyword(1, "f", TokenKind::If)),
+      'L' | 'l' => {
+        if length == 3 {
+          Ok(self.check_keyword(1, "OW", TokenKind::False))
+        } else {
+          Ok(self.check_keyword(1, "oop", TokenKind::Loop))
+        }
+      }
+      'm' => match length {
+        6 => Ok(self.check_keyword(1, "icros", TokenKind::Microseconds)),
+        2 => Ok(self.check_keyword(1, "s", TokenKind::Milliseconds)),
+        _ => Ok(self.check_keyword(1, "", TokenKind::Minutes)),
+      },
+      'N' | 'n' => {
+        if length == 4 {
+          Ok(self.check_keyword(1, "ull", TokenKind::Null))
+        } else {
+          Ok(self.check_keyword(1, "ot", TokenKind::Not))
+        }
+      }
+      'O' | 'o' => Ok(self.check_keyword(1, "r", TokenKind::Or)),
+      'P' | 'p' => Ok(self.check_keyword(1, "rint", TokenKind::Print)),
+      'R' | 'r' => {
+        if length == 7 {
+          Ok(self.check_keyword(1, "eadPin", TokenKind::Readpin))
+        } else {
+          Ok(self.check_keyword(1, "eturn", TokenKind::Return))
+        }
+      }
+      'S' | 's' => {
+        if length == 6 {
+          let n: char = lexeme.next().expect(SAFE_PEEK_MSG);
+          match n {
+            'e' => Ok(self.check_keyword(2, "tPin", TokenKind::Setpin)),
+            _ => Ok(self.check_keyword(1, "witch", TokenKind::Switch)),
+          }
+        } else {
+          if c == 's' { Ok(TokenKind::Seconds) } else { Ok(TokenKind::Identifier) }
+        }
+      }
+      'T' | 't' => {
+        if length == 4 {
+          match lexeme.next().expect(SAFE_PEEK_MSG) {
+            'r' => Ok(self.check_keyword(2, "ue", TokenKind::True)),
+            _ => Ok(self.check_keyword(1, "hen", TokenKind::Then)),
+          }
+        } else {
+          Ok(self.check_keyword(1, "o", TokenKind::To))
+        }
+      }
+      'W' | 'w' => Ok(self.check_keyword(1, "hile", TokenKind::While)),
+      'X' | 'x' => Ok(self.check_keyword(1, "or", TokenKind::Xor)),
+
+      _ => Ok(TokenKind::Identifier),
     }
   }
 
   fn identifier(&mut self) -> Result<Token, ArduintErr> {
     // Consume all the character/number/_'s
     while !self.is_at_end() {
-      let c: char = self
-        .peek()
-        .expect("identifier: peek should succeed while not at end");
+      let c: char = self.peek().expect(SAFE_PEEK_MSG);
 
       if !c.is_alphanumeric() && c != '_' {
         break;
@@ -264,14 +453,13 @@ impl<'a> Scanner<'a> {
     }
 
     // Decide what to make
-    let kind: TokenKind = self.identifier_type();
+    let kind: TokenKind = self.identifier_type()?;
     Ok(self.make_token(kind))
   }
 
   fn number(&mut self) -> Result<Token, ArduintErr> {
     // Scan through initial digits
-    let unexpected_msg = "number: peek should succeed while not at end";
-    while !self.is_at_end() && self.peek().expect(unexpected_msg).is_ascii_digit() {
+    while !self.is_at_end() && self.peek().expect(SAFE_PEEK_MSG).is_ascii_digit() {
       self.advance();
     }
     // check for '.'
@@ -279,7 +467,7 @@ impl<'a> Scanner<'a> {
       return Ok(self.make_token(TokenKind::Number));
     }
     // Check whether the following digits are numeric or not
-    if self.is_at_end() || !self.peek().expect(unexpected_msg).is_ascii_digit() {
+    if self.is_at_end() || !self.peek().expect(SAFE_PEEK_MSG).is_ascii_digit() {
       return Err(ArduintErr::new(
         ErrorKind::Compile,
         "Unterminated float.",
@@ -288,11 +476,27 @@ impl<'a> Scanner<'a> {
     }
 
     // Scan remaining digits
-    while !self.is_at_end() && self.peek().expect(unexpected_msg).is_ascii_digit() {
+    while !self.is_at_end() && self.peek().expect(SAFE_PEEK_MSG).is_ascii_digit() {
       self.advance();
     }
 
     Ok(self.make_token(TokenKind::Number))
+  }
+
+  fn string(&mut self) -> Result<Token, ArduintErr> {
+    let start_line: u32 = self.line;
+
+    while !self.is_at_end() && '\"' != self.peek().expect(SAFE_PEEK_MSG) {
+      self.advance();
+    }
+    match self.advance() {
+      Some(_) => Ok(self.make_token(TokenKind::String)),
+      None => Err(ArduintErr::new(
+        ErrorKind::Compile,
+        "Unterminated string.",
+        Some(Span::new(start_line, self.col_start, self.line, self.col_current)),
+      )),
+    }
   }
 
   /// Scans one token. Does not check whitespace or if we're already at the start of the file.
@@ -304,9 +508,7 @@ impl<'a> Scanner<'a> {
       return Ok(self.make_token(TokenKind::Eof));
     }
 
-    let c: char = self
-      .advance()
-      .expect("Cannot call scan_token() if there is nothing to scan.");
+    let c: char = self.advance().expect("Cannot call scan_token() if there is nothing to scan.");
 
     // Check if it's a number
     if c.is_numeric() {
@@ -314,8 +516,28 @@ impl<'a> Scanner<'a> {
     }
 
     // Check if it's an identifier, or if it's a definition
-    if c.is_alphabetic() {
-      return self.identifier();
+    if c.is_alphabetic() || c == '_' {
+      let token: Token = self.identifier()?;
+      if token.kind != TokenKind::Identifier {
+        return Ok(token);
+      }
+
+      // Check whether it's a definition and has been defined
+      let def = self.definitions.get(&token.lexeme);
+      let Some(definition) = def else {
+        return Ok(token); // If not it's a regular identifier
+      };
+      if definition.is_empty() {
+        return Ok(token);
+      }
+
+      // If it is, insert it's contents here and continue on happily
+      // We stop one space before the end so as to trick the program
+      // Into thinking we only scanned one token :)
+      if let Some((last, rest)) = definition.split_last() {
+        self.tokens.extend(rest.iter().cloned());
+        return Ok(last.clone());
+      }
     }
 
     // Match to decide what tokenKind it is.
@@ -332,6 +554,8 @@ impl<'a> Scanner<'a> {
       ']' => Ok(self.make_token(TokenKind::RightSquareBracket)),
       '{' => Ok(self.make_token(TokenKind::LeftSquigglyBracket)),
       '}' => Ok(self.make_token(TokenKind::RightSquigglyBracket)),
+
+      '\"' => self.string(),
 
       '+' => match self.peek() {
         Some('+') => Ok(self.make_double_token(TokenKind::PlusPlus)),
@@ -409,10 +633,7 @@ impl<'a> Scanner<'a> {
       }
     }
 
-    ScanOutput {
-      tokens: std::mem::take(&mut self.tokens),
-      errors,
-    }
+    ScanOutput { tokens: std::mem::take(&mut self.tokens), errors }
   }
 }
 
@@ -421,24 +642,148 @@ mod tests {
   use std::assert_eq;
 
   use super::Scanner;
-  use crate::compiler::token::{Token, TokenKind};
+  use crate::compiler::{scanner::*, token::TokenKind};
+
+  fn scan_test(source: &str) -> ScanOutput {
+    let mut scanner: Scanner<'_> = Scanner::new(source);
+    scanner.scan()
+  }
+  fn make_kind_vec(tokens: Vec<Token>) -> Vec<TokenKind> {
+    tokens.iter().map(|t| t.kind).collect::<Vec<_>>()
+  }
+
+  #[test]
+  fn strings_and_identifiers() {
+    let output: ScanOutput = scan_test("a = \"12\"; // Comment\nhello += \"world\"");
+    assert!(output.errors.is_empty());
+    assert_eq!(
+      make_kind_vec(output.tokens),
+      vec![
+        TokenKind::Identifier,
+        TokenKind::Equals,
+        TokenKind::String,
+        TokenKind::PointComma,
+        TokenKind::Newline,
+        TokenKind::Identifier,
+        TokenKind::PlusEquals,
+        TokenKind::String,
+      ]
+    );
+  }
+
+  #[test]
+  fn basic_definition_expansion() {
+    let output = scan_test("define VALUE as 42\nVALUE");
+    assert!(output.errors.is_empty());
+    assert_eq!(output.tokens.last().map(|token| token.kind), Some(TokenKind::Number));
+  }
+
+  #[test]
+  fn definition_accepts_underscore_name() {
+    let output = scan_test("define _PIN as 12\n_PIN");
+    assert!(output.errors.is_empty());
+    assert_eq!(output.tokens.last().map(|token| token.kind), Some(TokenKind::Number));
+  }
+
+  #[test]
+  fn existing_definition_is_expanded_in_another_definition() {
+    let output = scan_test("define ONE as 1\ndefine TWO as ONE + 2\nTWO");
+    assert!(output.errors.is_empty());
+    assert_eq!(
+      output
+        .tokens
+        .iter()
+        .filter(|token| token.kind != TokenKind::Newline)
+        .map(|token| token.kind)
+        .collect::<Vec<_>>(),
+      vec![TokenKind::Number, TokenKind::Plus, TokenKind::Number]
+    );
+  }
+
+  #[test]
+  fn multiline_definition_continuation() {
+    let output = scan_test("define SUM as 1 + \\\n 2\nSUM");
+    assert!(output.errors.is_empty());
+    assert_eq!(
+      output
+        .tokens
+        .iter()
+        .filter(|token| token.kind != TokenKind::Newline)
+        .map(|token| token.kind)
+        .collect::<Vec<_>>(),
+      vec![TokenKind::Number, TokenKind::Plus, TokenKind::Number]
+    );
+  }
+
+  #[test]
+  fn definition_at_eof_is_valid() {
+    let output = scan_test("define VALUE as 42");
+    assert!(output.errors.is_empty());
+  }
+
+  #[test]
+  fn trailing_backslash_in_definition_reports_error() {
+    let output = scan_test("define VALUE as 42\\");
+    assert_eq!(output.errors.len(), 1);
+    assert_eq!(output.errors[0].message, "Expect a newline after a '\\'.");
+  }
+
+  #[test]
+  fn missing_as_reports_error() {
+    let output = scan_test("define VALUE 42");
+    assert_eq!(output.errors.len(), 1);
+    assert_eq!(output.errors[0].message, "Expect 'as' after definition name.");
+  }
+
+  #[test]
+  fn crlf_multiline_definition_continuation() {
+    let output = scan_test("define SUM as 1 + \\\r\n 2\r\nSUM");
+    assert!(output.errors.is_empty());
+    assert_eq!(
+      output
+        .tokens
+        .iter()
+        .filter(|token| token.kind != TokenKind::Newline)
+        .map(|token| token.kind)
+        .collect::<Vec<_>>(),
+      vec![TokenKind::Number, TokenKind::Plus, TokenKind::Number]
+    );
+  }
+
+  #[test]
+  fn definition_preserves_newline_tokens() {
+    let output = scan_test("define a13 as function\n\na13 add(){1+2}\n");
+    assert!(output.errors.is_empty());
+    assert_eq!(output.tokens.iter().filter(|token| token.kind == TokenKind::Newline).count(), 3);
+  }
+
+  #[test]
+  fn sample_preserves_newlines_between_statements() {
+    let output = scan_test(
+      "// This is a comment\n\
+       define a13 as function\n\
+       \n\
+       a13 add(){1+2}\n\
+       \n\
+       function addA_plusB (arg1, arg2) {\n\
+         return arg1 + arg2\n\
+       }\n\
+       print addA_plusB(5, 1.00001)",
+    );
+    assert!(output.errors.is_empty());
+    assert_eq!(output.tokens.iter().filter(|token| token.kind == TokenKind::Newline).count(), 8);
+  }
 
   #[test]
   fn number_errs() {
-    let source = "123 0 0.123 0. .123 1.";
-    let mut scanner = Scanner::new(source);
-
-    let output = scanner.scan();
+    let output: ScanOutput = scan_test("123 0 0.123 0. .123 1.");
     assert_eq!(output.errors.len(), 2);
     assert_eq!(output.tokens[2].kind, TokenKind::Number);
   }
 
   #[test]
   fn analog_scanning() {
-    let source = "A12, A 12, A9, A0, A1.2, A(1+3), A133";
-    let mut scanner = Scanner::new(source);
-
-    let output = scanner.scan();
+    let output = scan_test("A12, A 12, A9, A0, A1.2, A(1+3), A133");
     assert_eq!(
       output.tokens.iter().map(|t| t.kind).collect::<Vec<_>>(),
       vec![
@@ -472,61 +817,47 @@ mod tests {
 
   #[test]
   fn closed_block_comment_is_valid() {
-    let source = "// comment\r\n/* first */\r\n";
-    let mut scanner = Scanner::new(source);
-
-    let output = scanner.scan();
+    let output = scan_test("// comment\r\n/* first */\r\n");
     assert!(output.errors.is_empty());
-    assert_eq!(output.tokens.len(), 1);
-    assert!(matches!(output.tokens[0].kind, TokenKind::Eof));
+    assert_eq!(
+      output.tokens.iter().map(|token| token.kind).collect::<Vec<_>>(),
+      vec![TokenKind::Newline, TokenKind::Newline]
+    );
   }
 
   #[test]
   fn unterminated_block_comment_reports_error() {
-    let source = "/* unterminated";
-    let mut scanner = Scanner::new(source);
-
-    let output = scanner.scan();
+    let output = scan_test("/* unterminated");
     assert_eq!(output.errors.len(), 1);
     assert_eq!(output.errors[0].message, "Unterminated block comment.");
   }
 
   #[test]
   fn newline() {
-    let source = ".\n\n,";
-    let mut scanner = Scanner::new(source);
-
-    let output: super::ScanOutput = scanner.scan();
+    let output: super::ScanOutput = scan_test(".\n\n,");
     assert_eq!(output.errors.len(), 0);
     assert_eq!(output.tokens[1].kind, TokenKind::Newline);
   }
 
   #[test]
   fn comment_leaves_newline() {
-    let source = "//comment\n,";
-    let mut scanner = Scanner::new(source);
-
-    let output: super::ScanOutput = scanner.scan();
+    let output: ScanOutput = scan_test("//comment\n,");
     assert_eq!(output.errors.len(), 0);
     assert_eq!(output.tokens[0].kind, TokenKind::Newline);
   }
 
   #[test]
   fn block_comment_leaves_newline() {
-    let source = "/*comm\nent*/\n,";
-    let mut scanner = Scanner::new(source);
-
-    let output: super::ScanOutput = scanner.scan();
+    let output: super::ScanOutput = scan_test("/*comm\nent*/\n,");
     assert_eq!(output.errors.len(), 0);
     assert_eq!(output.tokens[0].kind, TokenKind::Newline);
   }
 
   #[test]
   fn one_and_two_char_tokens() {
-    let source = "\\\\ , . ; : ( ) [ ] { } + ++ += - -- -= * *= / /= ^ ^= ! != = == < <= > >= % %= & && &= | || |=\n";
-    let mut scanner = Scanner::new(source);
-
-    let output: super::ScanOutput = scanner.scan();
+    let output: super::ScanOutput = scan_test(
+      "\\\\ , . ; : ( ) [ ] { } + ++ += - -- -= * *= / /= ^ ^= ! != = == < <= > >= % %= & && &= | || |=\n",
+    );
     assert!(output.errors.is_empty());
     assert_eq!(
       output.tokens.iter().map(|t| t.kind).collect::<Vec<_>>(),

@@ -1,2 +1,9 @@
 // This is a comment
-123 0 0.123 0. .123 1.
+define a13 as function
+
+a13 add(){1+2}
+
+function addA_plusB (arg1, arg2) {
+  return arg1 + arg2
+}
+print addA_plusB(5, 1.00001)

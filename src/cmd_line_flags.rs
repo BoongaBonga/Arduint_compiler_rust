@@ -59,11 +59,7 @@ fn set_path(flags: &mut CmdFlags, arg: String, _: &mut Args) -> Result<(), Ardui
 }
 fn set_com_port(flags: &mut CmdFlags, _: String, args: &mut Args) -> Result<(), ArduintErr> {
   match args.next() {
-    None => Err(ArduintErr::new(
-      ErrorKind::Cli,
-      "Expected com port 'COMx' after '-p'.",
-      None,
-    )),
+    None => Err(ArduintErr::new(ErrorKind::Cli, "Expected com port 'COMx' after '-p'.", None)),
     Some(port) => {
       flags.com_port = Some(port);
       Ok(())
@@ -91,10 +87,10 @@ pub fn get_cmd_flags(mut args: Args) -> Result<(), ArduintErr> {
   while let Some(arg) = args.next() {
     // Set the file name
     if !arg.starts_with("-") {
-      if flags.mode != CompilerMode::Unset && arg == "run" {
+      if flags.mode == CompilerMode::Unset && arg == String::from("run") {
         flags.mode = CompilerMode::Run;
         continue;
-      } else if flags.mode != CompilerMode::Unset && arg == "lex" {
+      } else if flags.mode == CompilerMode::Unset && arg == String::from("lex") {
         flags.mode = CompilerMode::Lex;
         continue;
       }
@@ -106,23 +102,23 @@ pub fn get_cmd_flags(mut args: Args) -> Result<(), ArduintErr> {
 
     match enabler {
       None => {
-        return Err(ArduintErr::new(
-          ErrorKind::Cli,
-          format!("Unknown argument: '{}'.", arg),
-          None,
-        ));
+        return Err(ArduintErr::new(ErrorKind::Cli, format!("Unknown argument: '{}'.", arg), None));
       }
       Some(fun) => fun(&mut flags, arg, &mut args)?,
     }
   }
 
+  if flags.mode == CompilerMode::Unset {
+    return Err(ArduintErr::new(
+      ErrorKind::Cli,
+      "Must run compiler in either 'run' mode or 'lex' mode.",
+      None,
+    ));
+  }
+
   // Finally, initialise the CMD_FLAGS struct
   CMD_FLAGS.set(flags).map_err(|_| {
-    ArduintErr::new(
-      ErrorKind::Cli,
-      "Command-line arguments have already been initialized.",
-      None,
-    )
+    ArduintErr::new(ErrorKind::Cli, "Command-line arguments have already been initialized.", None)
   })?;
   Ok(())
 }

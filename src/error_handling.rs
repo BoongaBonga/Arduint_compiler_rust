@@ -3,6 +3,8 @@ use std::process::ExitCode;
 use tower_lsp::Client;
 use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range, Url};
 
+use crate::compiler::token::Token;
+
 #[derive(Debug, Clone)]
 pub struct Span {
   pub start_line: u32,
@@ -13,12 +15,13 @@ pub struct Span {
 
 impl Span {
   pub fn new(start_line: u32, start_col: u32, end_line: u32, end_col: u32) -> Self {
-    Self {
-      start_line,
-      start_col,
-      end_line,
-      end_col,
-    }
+    Self { start_line, start_col, end_line, end_col }
+  }
+}
+
+impl From<Token> for Span {
+  fn from(a: Token) -> Self {
+    Self { start_line: a.line, start_col: a.col, end_line: a.line, end_col: a.col + a.length }
   }
 }
 
@@ -39,11 +42,7 @@ pub struct ArduintErr {
 
 impl ArduintErr {
   pub fn new(kind: ErrorKind, message: impl Into<String>, span: Option<Span>) -> Self {
-    Self {
-      kind,
-      message: message.into(),
-      span,
-    }
+    Self { kind, message: message.into(), span }
   }
 
   pub fn to_diagnostic(&self) -> Diagnostic {
@@ -82,9 +81,7 @@ impl ErrorReporter {
       Self::Terminal => print_cli_errors(&errors),
       Self::LanguageServer { client, uri } => {
         let diagnostics = errors.iter().map(ArduintErr::to_diagnostic).collect();
-        client
-          .publish_diagnostics(uri.clone(), diagnostics, None)
-          .await;
+        client.publish_diagnostics(uri.clone(), diagnostics, None).await;
       }
     }
   }
@@ -107,7 +104,7 @@ pub fn report_cli_error(error: &ArduintErr) {
       span.end_col + 1,
       error.message
     ),
-    None => eprintln!("{:?}: {}", error.kind, error.message),
+    None => eprintln!("{:?}: \x1b[31m{}\x1b[m", error.kind, error.message),
   }
 }
 

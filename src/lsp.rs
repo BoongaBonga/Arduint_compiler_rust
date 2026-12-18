@@ -18,14 +18,12 @@ impl LanguageServer for Backend {
   async fn initialize(&self, _: InitializeParams) -> Result<InitializeResult> {
     Ok(InitializeResult {
       capabilities: ServerCapabilities {
-        text_document_sync: Some(TextDocumentSyncCapability::Options(
-          TextDocumentSyncOptions {
-            save: Some(TextDocumentSyncSaveOptions::SaveOptions(SaveOptions {
-              include_text: Some(false),
-            })),
-            ..TextDocumentSyncOptions::default()
-          },
-        )),
+        text_document_sync: Some(TextDocumentSyncCapability::Options(TextDocumentSyncOptions {
+          save: Some(TextDocumentSyncSaveOptions::SaveOptions(SaveOptions {
+            include_text: Some(false),
+          })),
+          ..TextDocumentSyncOptions::default()
+        })),
         ..ServerCapabilities::default()
       },
       server_info: None,
@@ -41,6 +39,7 @@ impl LanguageServer for Backend {
     let errors = match read_saved_source(&uri) {
       Ok(source) => {
         let output = crate::process_source(&source);
+
         if CMD_FLAGS.get().is_some_and(|flags| flags.debug_scanner) {
           for token in &output.tokens {
             self
@@ -60,26 +59,16 @@ impl LanguageServer for Backend {
 
 fn read_saved_source(uri: &Url) -> std::result::Result<String, ArduintErr> {
   let path = uri.to_file_path().map_err(|_| {
-    ArduintErr::new(
-      ErrorKind::Cli,
-      format!("Cannot read non-file document URI: {uri}"),
-      None,
-    )
+    ArduintErr::new(ErrorKind::Cli, format!("Cannot read non-file document URI: {uri}"), None)
   })?;
 
   std::fs::read_to_string(&path).map_err(|error| {
-    ArduintErr::new(
-      ErrorKind::Cli,
-      format!("Could not read '{}': {error}", path.display()),
-      None,
-    )
+    ArduintErr::new(ErrorKind::Cli, format!("Could not read '{}': {error}", path.display()), None)
   })
 }
 
 pub async fn report_errors(client: Client, uri: Url, errors: Vec<ArduintErr>) {
-  ErrorReporter::LanguageServer { client, uri }
-    .report(errors)
-    .await;
+  ErrorReporter::LanguageServer { client, uri }.report(errors).await;
 }
 
 /// Only initializes Tokio and LSP stdin/stdout when explicitly called

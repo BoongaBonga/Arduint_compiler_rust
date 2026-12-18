@@ -173,7 +173,7 @@ pub enum TokenKind {
   OrOr,
   Newline,
   /*Error,*/
-  Eof,
+  //Eof, // This token is not produced by the scanner
 }
 
 #[derive(Debug, Clone)]

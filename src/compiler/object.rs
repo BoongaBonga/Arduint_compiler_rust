@@ -16,6 +16,10 @@ pub struct Interner {
 }
 
 impl Interner {
+  pub fn new() -> Self {
+    Self { map: HashMap::new(), strings: Vec::new() }
+  }
+
   pub fn intern(&mut self, s: &str) -> Symbol {
     if let Some(&sym) = self.map.get(s) {
       return sym;
@@ -32,6 +36,7 @@ impl Interner {
   }
 }
 
+#[derive(Debug, Clone)]
 pub struct ObjFunction {
   pub arity: u32,
   pub chunk: Chunk,
@@ -40,7 +45,14 @@ pub struct ObjFunction {
 
 pub type NativeFn = fn(&mut VM, &[Value]) -> Result<Value, ArduintErr>;
 
+#[derive(Debug, Clone)]
 pub struct ObjNative {
   pub arity: u32,
   pub function: NativeFn,
+}
+
+impl ObjFunction {
+  pub fn new(name: Symbol, arity: u32) -> Self {
+    Self { arity, chunk: Chunk::new(), name }
+  }
 }

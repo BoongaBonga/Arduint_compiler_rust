@@ -1,66 +1,83 @@
 use super::value::Value;
 
+#[repr(u8)]
 pub enum OpCode {
-  OpReturn, // Return from current function
-  OpCall,   // Call a function
-  OpNoOp,   // Do nothing
+  Return, // Return from current function
+  Call,   // Call a function
+  NoOp,   // Do nothing
 
-  OpConstant8,    // Push a constant on the stack (u8)
-  OpConstant16,   // Push a constant on the stack (u16)
-  OpPush1,        // Pushes 1 on the stack
-  OpNull,         // Pushes null on the stack
-  OpClone,        // Duplicates the value on top of the stack
-  OpDefineGlobal, // Define a global (constant index u8)
-  OpGetGlobal,    // Push global val on stack (u8)
-  OpSetGlobal,    // Set a global (u8)
-  OpGetLocal,     // Push a local value (offset u8) on the stack
-  OpSetLocal,     // Set a value to a local with index u8 (nopop)
-  OpPrint,        // Print stacktop wo popping to console
+  Constant8,    // Push a constant on the stack (u8)
+  Constant16,   // Push a constant on the stack (u16)
+  Push1,        // Pushes 1 on the stack
+  Null,         // Pushes null on the stack
+  Clone,        // Duplicates the value on top of the stack
+  DefineGlobal, // Define a global (constant index u8)
+  GetGlobal,    // Push global val on stack (u8)
+  SetGlobal,    // Set a global (u8)
+  GetLocal,     // Push a local value (offset u8) on the stack
+  SetLocal,     // Set a value to a local with index u8 (nopop)
+  Print,        // Print stacktop wo popping to console
 
-  OpJumpIfFalse, // Jump if stackTop = false without popping (u16, fw)
-  OpJump,        // Jump forward u16 offset
-  OpLoop,        // Jump backward u16 offset
+  JumpIfFalse, // Jump if stackTop = false without popping (u16, fw)
+  Jump,        // Jump forward u16 offset
+  Loop,        // Jump backward u16 offset
 
-  OpAssign, // Unused i think
+  Assign, // Unused i think
 
-  OpPop,         // Pop value off of stack
-  OpConvertType, // Convert stacktop to given type (u8: ConversionType)
+  Pop,         // Pop value off of stack
+  ConvertType, // Convert stacktop to given type (u8: ConversionType)
 
-  OpAdd,      // Add top two stack slots and push to stack
-  OpSubtract, // Same but sub
-  OpMultiply, // "
-  OpDivide,   // "
-  OpModulo,   // "
-  OpNegate,   // Negate top of stack
-  OpPower,    // do lowest stackslot to the power of stacktop and push
-  OpAnd,      // Bitwise and
-  OpNot,      // Not stacktop
-  OpOr,       // Bitwise or
-  OpXor,      // xor
+  Add,      // Add top two stack slots and push to stack
+  Subtract, // Same but sub
+  Multiply, // "
+  Divide,   // "
+  Modulo,   // "
+  Negate,   // Negate top of stack
+  Power,    // do lowest stackslot to the power of stacktop and push
+  And,      // Bitwise and
+  Not,      // Not stacktop
+  Or,       // Bitwise or
+  Xor,      // xor
 
-  OpEquals, // pushes true if top two slots are equal (pops both)
-  OpCase,   // pushes true if top two slots are equal (pops only one)
-  OpNotEquals,
-  OpGreater,
-  OpGreaterOrEqual,
-  OpLess,
-  OpLessOrEqual,
-  OpAndAnd,
-  OpOrOr,
+  Equals, // pushes true if top two slots are equal (pops both)
+  Case,   // pushes true if top two slots are equal (pops only one)
+  NotEquals,
+  Greater,
+  GreaterOrEqual,
+  Less,
+  LessOrEqual,
+  AndAnd,
+  OrOr,
 
   // Arduino functions
-  OpSetpin,      // Sets pin (a) to value (b) on the stack
-  OpDelayMicros, // Delays execution for (a) µs
-  OpDelayMs,     // Delays execution for (a) ms
-  OpDelayS,      // Delays execution for (a) s
-  OpDelayM,      // Delays execution for (a) m
-  OpDelayH,      // Delays execution for (a) h
+  Setpin,      // Sets pin (a) to value (b) on the stack
+  DelayMicros, // Delays execution for (a) µs
+  DelayMs,     // Delays execution for (a) ms
+  DelayS,      // Delays execution for (a) s
+  DelayM,      // Delays execution for (a) m
+  DelayH,      // Delays execution for (a) h
 
-  OpError, // Skip
+  Error = u8::MAX, // Skip
 }
 
+#[derive(Debug, Clone)]
 pub struct Chunk {
   pub constants: Vec<Value>,
-  pub bytecode: Vec<OpCode>,
+  pub bytecode: Vec<u8>,
   pub lines: Vec<u32>,
+}
+
+impl Chunk {
+  pub fn new() -> Self {
+    Self { constants: Vec::new(), bytecode: Vec::new(), lines: Vec::new() }
+  }
+
+  pub fn write_op(&mut self, opcode: OpCode, line: u32) {
+    self.write_byte(opcode as u8, line);
+  }
+
+  pub fn write_byte(&mut self, byte: u8, line: u32) {
+    self.bytecode.push(byte);
+    self.lines.push(line);
+  }
 }

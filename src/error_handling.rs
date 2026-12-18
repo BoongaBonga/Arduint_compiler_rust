@@ -21,6 +21,11 @@ impl Span {
 
 impl From<Token> for Span {
   fn from(a: Token) -> Self {
+    Self::from(&a)
+  }
+}
+impl From<&Token> for Span {
+  fn from(a: &Token) -> Self {
     Self { start_line: a.line, start_col: a.col, end_line: a.line, end_col: a.col + a.length }
   }
 }

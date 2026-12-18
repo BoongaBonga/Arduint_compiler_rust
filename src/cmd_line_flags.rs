@@ -38,18 +38,46 @@ impl CmdFlags {
 pub static CMD_FLAGS: OnceLock<CmdFlags> = OnceLock::new();
 
 fn enable_lsp(flags: &mut CmdFlags, _: String, _: &mut Args) -> Result<(), ArduintErr> {
+  if flags.debug_vm | flags.debug_parser | flags.debug_scanner {
+    return Err(ArduintErr::new(
+      ErrorKind::Cli,
+      "It is not allowed to enable both LSP mode and have debug printing.",
+      None,
+    ));
+  }
   flags.lsp_mode = true;
   Ok(())
 }
 fn enable_ds(flags: &mut CmdFlags, _: String, _: &mut Args) -> Result<(), ArduintErr> {
+  if flags.lsp_mode {
+    return Err(ArduintErr::new(
+      ErrorKind::Cli,
+      "Cannot have debug printing whilst in LSP mode.",
+      None,
+    ));
+  }
   flags.debug_scanner = true;
   Ok(())
 }
 fn enable_dp(flags: &mut CmdFlags, _: String, _: &mut Args) -> Result<(), ArduintErr> {
+  if flags.lsp_mode {
+    return Err(ArduintErr::new(
+      ErrorKind::Cli,
+      "Cannot have debug printing whilst in LSP mode.",
+      None,
+    ));
+  }
   flags.debug_parser = true;
   Ok(())
 }
 fn enable_dv(flags: &mut CmdFlags, _: String, _: &mut Args) -> Result<(), ArduintErr> {
+  if flags.lsp_mode {
+    return Err(ArduintErr::new(
+      ErrorKind::Cli,
+      "Cannot have debug printing whilst in LSP mode.",
+      None,
+    ));
+  }
   flags.debug_vm = true;
   Ok(())
 }
@@ -108,12 +136,16 @@ pub fn get_cmd_flags(mut args: Args) -> Result<(), ArduintErr> {
     }
   }
 
+  // Catch any errors in the command
   if flags.mode == CompilerMode::Unset {
     return Err(ArduintErr::new(
       ErrorKind::Cli,
       "Must run compiler in either 'run' mode or 'lex' mode.",
       None,
     ));
+  }
+  if flags.lsp_mode && flags.mode == CompilerMode::Run {
+    return Err(ArduintErr::new(ErrorKind::Cli, "Cannot run programs in lsp mode.", None));
   }
 
   // Finally, initialise the CMD_FLAGS struct

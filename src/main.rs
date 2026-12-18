@@ -7,7 +7,7 @@ use std::{env, fs, process::ExitCode};
 
 use crate::cmd_line_flags::*;
 use crate::compiler::scanner::{ScanOutput, Scanner};
-use crate::compiler::token::TokenKind;
+use crate::compiler::vm::VM;
 use crate::error_handling::{ArduintErr, ErrorKind, exit_with_error, print_cli_errors};
 use crate::lsp::start_lsp;
 
@@ -22,16 +22,26 @@ fn main() -> ExitCode {
     return exit_with_error(&err);
   };
 
+  // If we're in LSP mode, we start up LSP and we're happy
   if cmd_flags.lsp_mode {
     start_lsp();
     return ExitCode::SUCCESS;
   }
 
-  let Some(path) = cmd_flags.path.as_deref() else {
-    let err = ArduintErr::new(ErrorKind::Cli, "Expected a source file path.", None);
-    return exit_with_error(&err);
-  };
+  // If we're in CLI mode, check if a source was given.
+  match cmd_flags.path.as_deref() {
+    None => {
+      // Run in REPL mode, without a source file
+      run_repl()
+    }
+    Some(path) => {
+      // Run from source file
+      run_file(path)
+    }
+  }
+}
 
+fn run_file(path: &str) -> ExitCode {
   let source = match fs::read_to_string(path) {
     Ok(source) => source,
     Err(error) => {
@@ -42,16 +52,6 @@ fn main() -> ExitCode {
   };
 
   let output: ScanOutput = process_source(&source);
-  if cmd_flags.debug_scanner {
-    for token in &output.tokens {
-      print!("[{}", token.print());
-      if token.kind == TokenKind::Newline {
-        print!("]\n");
-      } else {
-        print!("] ");
-      }
-    }
-  }
 
   if output.errors.is_empty() {
     ExitCode::SUCCESS
@@ -61,7 +61,12 @@ fn main() -> ExitCode {
   }
 }
 
+fn run_repl() -> ExitCode {
+  ExitCode::SUCCESS
+}
+
 pub(crate) fn process_source(source: &str) -> ScanOutput {
-  let mut scanner: Scanner = Scanner::new(source);
+  let mut vm: VM = VM::new();
+  let mut scanner: Scanner = Scanner::new(&mut vm.state, source);
   scanner.scan()
 }

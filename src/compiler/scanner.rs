@@ -1,7 +1,11 @@
 use std::collections::HashMap;
 
 use crate::{
-  compiler::token::{Token, TokenKind},
+  compiler::{
+    object::{Interner, Symbol},
+    token::{Token, TokenKind},
+    vm::GlobalState,
+  },
   error_handling::{ArduintErr, ErrorKind, Span},
 };
 
@@ -13,9 +17,10 @@ pub struct ScanOutput {
 }
 
 /// Scanner must live as long as source str
-pub struct Scanner<'a> {
+pub struct Scanner<'a, 'b> {
   pub tokens: Vec<Token>,
-  pub definitions: HashMap<String, Vec<Token>>,
+  pub definitions: &'b mut HashMap<Symbol, Vec<Token>>,
+  pub interner: &'b mut Interner,
   pub source: &'a str,
   start: usize,
   current: usize,
@@ -25,11 +30,12 @@ pub struct Scanner<'a> {
   pub had_error: bool,
 }
 
-impl<'a> Scanner<'a> {
-  pub fn new(source: &'a str) -> Self {
+impl<'a, 'b> Scanner<'a, 'b> {
+  pub fn new(state: &'b mut GlobalState, source: &'a str) -> Self {
     Self {
       tokens: Vec::new(),
-      definitions: HashMap::new(),
+      definitions: &mut state.definitions,
+      interner: &mut state.strings,
       source,
       start: 0,
       current: 0,
@@ -144,7 +150,7 @@ impl<'a> Scanner<'a> {
     }
 
     // We reached EOF without finding closing '*/'.
-    self.had_error = true;
+
     Err(ArduintErr::new(
       ErrorKind::Compile,
       "Unterminated block comment.",
@@ -265,7 +271,7 @@ impl<'a> Scanner<'a> {
 
       // Check if it is important
       match token.kind {
-        TokenKind::Newline | TokenKind::Eof => break,
+        TokenKind::Newline /*| TokenKind::Eof*/ => break,
         TokenKind::Backslash => {
           // Try consuming a newline
           if self.is_at_end() {
@@ -288,7 +294,8 @@ impl<'a> Scanner<'a> {
         }
         TokenKind::Identifier => {
           // Check if the identifier is a definition
-          let local_definition: Option<&Vec<Token>> = self.definitions.get(&token.lexeme);
+          let local_definition: Option<&Vec<Token>> =
+            self.definitions.get(&self.interner.intern(&token.lexeme));
           match local_definition {
             None => (),
             Some(loc_def) => {
@@ -306,7 +313,7 @@ impl<'a> Scanner<'a> {
     }
 
     // And finally don't forget to register the definition
-    self.definitions.insert(name_token.lexeme, definition);
+    self.definitions.insert(self.interner.intern(&name_token.lexeme), definition);
 
     Ok(())
   }
@@ -505,7 +512,7 @@ impl<'a> Scanner<'a> {
     self.col_start = self.col_current;
 
     if self.is_at_end() {
-      return Ok(self.make_token(TokenKind::Eof));
+      return Ok(self.make_token(TokenKind::Newline));
     }
 
     let c: char = self.advance().expect("Cannot call scan_token() if there is nothing to scan.");
@@ -523,7 +530,7 @@ impl<'a> Scanner<'a> {
       }
 
       // Check whether it's a definition and has been defined
-      let def = self.definitions.get(&token.lexeme);
+      let def = self.definitions.get(&self.interner.intern(&token.lexeme));
       let Some(definition) = def else {
         return Ok(token); // If not it's a regular identifier
       };
@@ -633,6 +640,7 @@ impl<'a> Scanner<'a> {
       }
     }
 
+    self.had_error = !errors.is_empty();
     ScanOutput { tokens: std::mem::take(&mut self.tokens), errors }
   }
 }
@@ -645,7 +653,8 @@ mod tests {
   use crate::compiler::{scanner::*, token::TokenKind};
 
   fn scan_test(source: &str) -> ScanOutput {
-    let mut scanner: Scanner<'_> = Scanner::new(source);
+    let mut state: GlobalState = GlobalState::new();
+    let mut scanner: Scanner<'_, '_> = Scanner::new(&mut state, source);
     scanner.scan()
   }
   fn make_kind_vec(tokens: Vec<Token>) -> Vec<TokenKind> {

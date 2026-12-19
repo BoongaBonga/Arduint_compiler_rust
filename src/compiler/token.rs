@@ -196,6 +196,36 @@ impl Token {
       _ => format!("{kind}"),
     }
   }
+
+  pub fn is_assignment_token(&self) -> bool {
+    self.kind >= TokenKind::Equals && self.kind <= TokenKind::PercentEquals
+  }
+
+  pub fn is_statement_token(&self) -> bool {
+    match self.kind {
+      TokenKind::If
+      | TokenKind::Else
+      | TokenKind::Switch
+      | TokenKind::Case
+      | TokenKind::Default
+      | TokenKind::Do
+      | TokenKind::While
+      | TokenKind::For
+      | TokenKind::Loop
+      | TokenKind::Return
+      | TokenKind::Break
+      | TokenKind::Continue
+      | TokenKind::Function
+      | TokenKind::Setpin
+      | TokenKind::Readpin
+      | TokenKind::Delay
+      | TokenKind::Print
+      | TokenKind::Define
+      | TokenKind::PointComma
+      | TokenKind::Newline => true,
+      _ => false,
+    }
+  }
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 use std::{
   collections::{HashMap, HashSet},
+  println,
   rc::Rc,
   sync::Mutex,
   todo,
@@ -79,7 +80,7 @@ pub struct Compiler {
 }
 
 pub struct Parser<'a> {
-  pub tokens: Vec<Token>,
+  tokens: Vec<Token>,
   index: usize,
 
   breaks_to_patch: Vec<usize>,
@@ -135,6 +136,7 @@ impl<'a> Parser<'a> {
     }
   }
 
+  /// There must always be a compiler on top of teh stack to call this
   fn current_compiler_mut(&mut self) -> &mut Compiler {
     self.compilers.last_mut().unwrap()
   }
@@ -171,12 +173,20 @@ impl<'a> Parser<'a> {
       return None;
     }
 
+    // Print generated chunk once finished if in debug mode
     if CMD_FLAGS.get().unwrap().debug_parser {
-      // TODO: print chunk
+      println!(
+        "{}",
+        self.compilers.last().unwrap().function.chunk.print(&self.global_state.strings)
+      );
     }
 
     self.emit_return();
     self.compilers.pop().map(|compiler| compiler.function)
+  }
+
+  fn is_at_end(&self) -> bool {
+    self.index >= self.tokens.len()
   }
 
   fn peek(&self) -> Option<&Token> {
@@ -186,22 +196,14 @@ impl<'a> Parser<'a> {
     if self.index == 0 { None } else { self.tokens.get(self.index - 1) }
   }
   fn previous_non_newline(&self) -> Option<&Token> {
-    for t in self.tokens[..self.index].iter().rev() {
-      if t.kind != TokenKind::Newline {
-        return Some(t);
-      }
-    }
-    None
+    let end = self.index.min(self.tokens.len());
+    self.tokens[..end].iter().rev().find(|token| token.kind != TokenKind::Newline)
   }
   fn peek_behind(&self, offset: usize) -> Option<&Token> {
-    if self.index - offset < 0 { None } else { self.tokens.get(self.index - offset) }
+    self.index.checked_sub(offset).and_then(|i| self.tokens.get(i))
   }
   fn peek_ahead(&self, offset: usize) -> Option<&Token> {
-    if self.index + offset >= self.tokens.len() {
-      None
-    } else {
-      self.tokens.get(self.index + offset)
-    }
+    self.index.checked_add(offset).and_then(|i| self.tokens.get(i))
   }
 
   fn next(&mut self) -> Option<&Token> {
@@ -228,6 +230,24 @@ impl<'a> Parser<'a> {
     chunk.write_op(op1, line);
     chunk.write_op(op2, line);
   }
+
+  fn emit_op_u8(&mut self, op: u8) {
+    let line = match self.previous_non_newline() {
+      Some(t) => t.line,
+      None => 0,
+    };
+    self.current_chunk_mut().write_byte(op, line);
+  }
+  fn emit_op_u16(&mut self, op: u16) {
+    let line = match self.previous_non_newline() {
+      Some(t) => t.line,
+      None => 0,
+    };
+    let chunk = self.current_chunk_mut();
+    chunk.write_byte((op >> 8) as u8, line);
+    chunk.write_byte((op & 0xff) as u8, line);
+  }
+
   fn emit_return(&mut self) {
     self.emit_ops(OpCode::Null, OpCode::Return);
   }
@@ -249,6 +269,14 @@ impl<'a> Parser<'a> {
       span: self.peek().map(Span::from),
       message: message.into(),
     });
+  }
+  fn error_unexpected_token(&mut self, token: &Token) {
+    self.error_state();
+    self.errors.push(ArduintErr::new(
+      ErrorKind::Compile,
+      format!("Unexpected token: '{}'.", token.lexeme),
+      Some(token.into()),
+    ));
   }
 
   fn consume(&mut self, expected: TokenKind, message: &str) -> bool {
@@ -288,5 +316,46 @@ impl<'a> Parser<'a> {
     while self.peek().is_some_and(|t| t.kind != TokenKind::Newline) {
       self.next();
     }
+  }
+
+  /// Emits a jump instruction. returns the index at which a temporary value was placed.
+  fn emit_jump(&mut self, instruction: OpCode) -> usize {
+    self.emit_op(instruction);
+    self.emit_ops(OpCode::Error, OpCode::Error);
+    self.current_chunk().bytecode.len() - 2
+  }
+
+  /// Patches a previously emitted jump instruction. Takes the returned offset of the emit_jump()
+  fn patch_jump(&mut self, offset: usize) {
+    // -2 to adjust for the bytecode for the jump offset itself.
+    let jump = self.current_chunk().bytecode.len() - offset - 2;
+
+    if jump > u16::MAX as usize {
+      self.error_at_current("Too much code to jump over.");
+      return;
+    }
+
+    let bytecode = &mut self.current_chunk_mut().bytecode;
+    bytecode[offset] = ((jump >> 8) & 0xff) as u8;
+    bytecode[offset + 1] = (jump & 0xff) as u8;
+  }
+
+  /// Emits either the op8 or the op16 instruction depending on the size of 'bytes'.
+  /// Always emits bytes aswell afterward.
+  fn emit_8_or_16_bytes(&mut self, bytes: u16, op8: OpCode, op16: OpCode) {
+    if bytes > u8::MAX as u16 {
+      self.emit_op(op16);
+      self.emit_op_u16(bytes);
+    } else {
+      self.emit_op_u16((op8 as u16) << 8 | bytes as u16);
+    }
+  }
+
+  fn match_assignment_token(&mut self) -> bool {
+    let is_assignment = self.peek().is_some_and(|t| t.is_assignment_token());
+    if is_assignment {
+      self.next();
+    }
+    is_assignment
   }
 }

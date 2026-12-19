@@ -235,4 +235,9 @@ impl Chunk {
     self.bytecode.push(byte);
     self.lines.push(line);
   }
+
+  pub fn write_constant(&mut self, constant: Value) -> usize {
+    self.constants.push(constant);
+    self.constants.len()
+  }
 }

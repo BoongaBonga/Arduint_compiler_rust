@@ -1,6 +1,6 @@
 use std::{
   collections::{HashMap, HashSet},
-  println,
+  panic, println,
   rc::Rc,
   sync::Mutex,
   todo,
@@ -62,8 +62,8 @@ struct ParseRule {
 }
 
 pub struct Local {
-  pub name: Token,
-  pub depth: u32,
+  pub name: Symbol,
+  pub depth: isize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,15 +76,15 @@ pub struct Compiler {
   kind: FunctionType,
   function: ObjFunction,
   locals: Vec<Local>,
-  scope_depth: u32,
+  scope_depth: usize,
 }
 
 pub struct Parser<'a> {
   tokens: Vec<Token>,
   index: usize,
 
-  breaks_to_patch: Vec<usize>,
-  continues_to_patch: Vec<usize>,
+  breaks_to_patch: Vec<Vec<usize>>, // Breaks must jump forward -> indirection
+  continue_indices: Vec<usize>,     // We already know where these end up
 
   pub is_valid_program: bool, // Global indicator of whether an error has been encountered
   had_error: bool,            // Local indicator of errors (gets synced after a statement)
@@ -98,16 +98,7 @@ pub struct Parser<'a> {
 
 impl Compiler {
   fn new(interner: &mut Interner, kind: FunctionType, name: &str) -> Self {
-    let initial_local = Local {
-      name: Token {
-        kind: TokenKind::Identifier,
-        lexeme: String::new(),
-        line: 0,
-        col: 0,
-        length: 0,
-      },
-      depth: 0,
-    };
+    let initial_local = Local { name: interner.intern(""), depth: 0 };
 
     Self {
       kind,
@@ -115,6 +106,20 @@ impl Compiler {
       locals: vec![initial_local],
       scope_depth: 0,
     }
+  }
+
+  /// Adds a local to the current compiler's locals
+  fn add_local(&mut self, symbol: Symbol, name: &Token) -> Result<(), ArduintErr> {
+    if self.locals.len() == u8::MAX as usize {
+      return Err(ArduintErr {
+        kind: ErrorKind::Compile,
+        span: Some(name.into()),
+        message: "Too many locals in one block.".into(),
+      });
+    }
+
+    self.locals.push(Local { name: symbol, depth: -1 });
+    Ok(())
   }
 }
 
@@ -126,7 +131,7 @@ impl<'a> Parser<'a> {
       tokens: scanner.tokens,
       index: 0,
       breaks_to_patch: Vec::new(),
-      continues_to_patch: Vec::new(),
+      continue_indices: Vec::new(),
       is_valid_program: true,
       had_error: false,
       is_in_loop: false,
@@ -136,7 +141,6 @@ impl<'a> Parser<'a> {
     }
   }
 
-  /// There must always be a compiler on top of teh stack to call this
   fn current_compiler_mut(&mut self) -> &mut Compiler {
     self.compilers.last_mut().unwrap()
   }
@@ -170,6 +174,7 @@ impl<'a> Parser<'a> {
 
   fn end_compiler(&mut self) -> Option<ObjFunction> {
     if self.compilers.is_empty() {
+      self.default_error("Tried ending non-existing compiler.");
       return None;
     }
 
@@ -278,6 +283,18 @@ impl<'a> Parser<'a> {
       Some(token.into()),
     ));
   }
+  fn default_error(&mut self, message: &str) {
+    self.error_state();
+    self.errors.push(ArduintErr::new(ErrorKind::Compile, message, None));
+  }
+  fn error_from_token(&mut self, token: &Token, message: &str) {
+    self.error_state();
+    self.errors.push(ArduintErr::new(ErrorKind::Compile, message, Some(token.into())));
+  }
+  fn error_from_span(&mut self, span: Span, message: &str) {
+    self.error_state();
+    self.errors.push(ArduintErr::new(ErrorKind::Compile, message, Some(span)));
+  }
 
   fn consume(&mut self, expected: TokenKind, message: &str) -> bool {
     self.skip_whitespace();
@@ -288,12 +305,7 @@ impl<'a> Parser<'a> {
       return true;
     }
 
-    self.errors.push(ArduintErr {
-      kind: ErrorKind::Compile,
-      span: current.map(Span::from),
-      message: message.into(),
-    });
-    self.error_state();
+    self.error_at_current(message);
 
     self.next();
     return false;
@@ -357,5 +369,163 @@ impl<'a> Parser<'a> {
       self.next();
     }
     is_assignment
+  }
+
+  fn begin_scope(&mut self) {
+    self.compilers.last_mut().unwrap().scope_depth += 1;
+  }
+
+  fn end_scope(&mut self) {
+    if self.compilers.len() == 0 {
+      self.default_error("Tried ending non-existing scope.");
+      return;
+    }
+    let current = self.compilers.last_mut().unwrap();
+    current.scope_depth -= 1;
+
+    let mut pop_count = 0;
+    // Find out how many locals we should pop
+    while current.locals.len() > 0
+      && current.locals.last().unwrap().depth > current.scope_depth as isize
+    {
+      current.locals.pop();
+      pop_count += 1;
+    }
+
+    // Emit the pop instructions
+    for _ in 0..pop_count {
+      self.emit_op(OpCode::Pop);
+    }
+  }
+
+  fn enter_loop(&mut self, continue_index: usize) {
+    self.breaks_to_patch.push(Vec::new());
+    self.continue_indices.push(continue_index);
+  }
+
+  fn exit_loop(&mut self, break_index: usize) {
+    let Some(break_vec) = self.breaks_to_patch.pop() else {
+      self.default_error("Tried exiting non-existing loop.");
+      return;
+    };
+    self.continue_indices.pop();
+
+    // Loop through the break indices to patch
+    for index in break_vec {
+      // Calculate offset (We can safely assume jump < u16::MAX since loops can't be
+      // that big) to jump forward to
+      let offset: usize = break_index - index - 2;
+      let bytecode = &mut self.current_chunk_mut().bytecode;
+      bytecode[index + 1] = (offset >> 8) as u8;
+      bytecode[index + 2] = offset as u8;
+    }
+  }
+
+  /// Hands back the index it which the local with the given name is stored. If it isn't stored already, returns -1.
+  fn resolve_local(&mut self, name: &Token) -> isize {
+    let mut error: bool = false;
+    // Loop through locals, checking if this name is already present
+    for (i, local) in self.current_compiler().locals.iter().enumerate().rev() {
+      let local_name: &str = self.global_state.strings.resolve(local.name);
+
+      if name.lexeme == local_name {
+        // If it is, also check if this is in the identifier's initialisation.
+        if local.depth == -1 {
+          error = true;
+          break;
+        }
+        return i as isize;
+      }
+    }
+    if error {
+      self.error_from_token(name, "Can't read local variable in it's own initialiser.");
+    }
+    -1 // Not found
+  }
+
+  /// Returns whether or not this global exists already. (whether or not it's declared already)
+  fn global_exists(&mut self, name: &Token) -> bool {
+    let name = self.global_state.strings.intern(&name.lexeme);
+    self.global_state.globals.contains(&name) || self.global_state.declared_globals.contains(&name)
+  }
+
+  /// Returns a constant table index from an identifier token.
+  fn identifier_constant(&mut self, name: Symbol) -> usize {
+    let chunk: &mut Chunk = self.current_chunk_mut();
+
+    for (i, constant) in chunk.constants.iter().enumerate() {
+      if let Value::String(s) = constant {
+        if *s == name {
+          return i;
+        }
+      }
+    }
+    chunk.write_constant(Value::String(name))
+  }
+
+  /// Declare a new (local) variable. If in global scope, returns immediately.
+  /// Must have consumed name token before calling this function!
+  fn declare_variable(&mut self) {
+    if self.current_compiler().scope_depth == 0 {
+      return;
+    }
+
+    let Some(name) = self.index.checked_sub(1).and_then(|index| self.tokens.get(index)) else {
+      self.default_error("Cannot declare a local variable without a name token.");
+      return;
+    };
+
+    // Check if there's already a variable with this name?
+
+    let symbol = self.global_state.strings.intern(&name.lexeme);
+    let result = self.compilers.last_mut().unwrap().add_local(symbol, name);
+    if let Err(error) = result {
+      self.error_state();
+      self.errors.push(error);
+    }
+  }
+
+  /// Creates a new variable (global or local) and returns it's index in the constant table or the local vec.
+  fn parse_variable(&mut self) -> usize {
+    self.declare_variable();
+
+    let compiler = self.current_compiler();
+
+    // If we're in local scope, return the newly created local from declare_variable()
+    if compiler.scope_depth > 0 {
+      compiler.locals.len() - 1
+    } else {
+      // Otherwise, return a new global constant
+      let Some(name) = self.index.checked_sub(1).and_then(|index| self.tokens.get(index)) else {
+        panic!("Cannot call parse_variable without token in front.");
+      };
+
+      let name = self.global_state.strings.intern(&name.lexeme);
+      self.identifier_constant(name)
+    }
+  }
+
+  /// Mark the local in <slot> as initialised.
+  fn mark_local_initialised(&mut self, slot: usize) {
+    // Globals can be accessed without being initialised
+    let c = self.current_compiler_mut();
+    if c.scope_depth == 0 {
+      return;
+    }
+    c.locals[slot].depth = c.scope_depth as isize;
+  }
+
+  /// Mark the last pushed local initialised.
+  fn mark_initialised(&mut self) {
+    self.mark_local_initialised(self.current_compiler().locals.len());
+  }
+
+  fn define_variable(&mut self, global: u8) {
+    if self.current_compiler().scope_depth > 0 {
+      self.mark_initialised();
+    } else {
+      self.emit_op(OpCode::DefineGlobal);
+      self.emit_op_u8(global);
+    }
   }
 }

@@ -226,6 +226,10 @@ impl Token {
       _ => false,
     }
   }
+
+  pub fn identifier_equals(&self, b: &Token) -> bool {
+    if self.length != b.length { false } else { self.lexeme == b.lexeme }
+  }
 }
 
 #[cfg(test)]

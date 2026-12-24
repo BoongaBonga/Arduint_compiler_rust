@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use crate::{
+  cmd_line_flags::CMD_FLAGS,
   compiler::{
     object::{Interner, Symbol},
     token::{Token, TokenKind},
@@ -624,7 +625,7 @@ impl<'a, 'b> Scanner<'a, 'b> {
     }
   }
 
-  pub fn scan(&mut self) -> ScanOutput {
+  pub fn scan(mut self) -> ScanOutput {
     let mut errors: Vec<ArduintErr> = Vec::new();
 
     // Loop through the file, creating tokens on the go
@@ -641,7 +642,17 @@ impl<'a, 'b> Scanner<'a, 'b> {
     }
 
     self.had_error = !errors.is_empty();
-    ScanOutput { tokens: std::mem::take(&mut self.tokens), errors }
+
+    let tokens: Vec<Token> = self.tokens;
+
+    // Print output perhaps
+    if CMD_FLAGS.get().expect("Should initialise flags before compilation.").debug_scanner {
+      for token in &tokens {
+        print!("[{}] ", token.print());
+      }
+    }
+
+    ScanOutput { tokens, errors }
   }
 }
 

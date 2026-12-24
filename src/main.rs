@@ -3,9 +3,11 @@ mod compiler;
 mod error_handling;
 mod lsp;
 
+use std::todo;
 use std::{env, fs, process::ExitCode};
 
 use crate::cmd_line_flags::*;
+use crate::compiler::compiler::compile;
 use crate::compiler::scanner::{ScanOutput, Scanner};
 use crate::compiler::vm::VM;
 use crate::error_handling::{ArduintErr, ErrorKind, exit_with_error, print_cli_errors};
@@ -51,22 +53,22 @@ fn run_file(path: &str) -> ExitCode {
     }
   };
 
-  let output: ScanOutput = process_source(&source);
+  let output = process_source(&source);
 
-  if output.errors.is_empty() {
-    ExitCode::SUCCESS
-  } else {
-    print_cli_errors(&output.errors);
-    ExitCode::FAILURE
+  match output {
+    Ok(_) => ExitCode::SUCCESS,
+    Err(e) => {
+      print_cli_errors(&e);
+      ExitCode::FAILURE
+    }
   }
 }
 
 fn run_repl() -> ExitCode {
-  ExitCode::SUCCESS
+  todo!()
 }
 
-pub(crate) fn process_source(source: &str) -> ScanOutput {
+pub(crate) fn process_source(source: &str) -> Result<(), Vec<ArduintErr>> {
   let mut vm: VM = VM::new();
-  let mut scanner: Scanner = Scanner::new(&mut vm.state, source);
-  scanner.scan()
+  compile(&mut vm, source)
 }

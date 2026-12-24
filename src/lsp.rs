@@ -39,16 +39,10 @@ impl LanguageServer for Backend {
     let errors = match read_saved_source(&uri) {
       Ok(source) => {
         let output = crate::process_source(&source);
-
-        if CMD_FLAGS.get().is_some_and(|flags| flags.debug_scanner) {
-          for token in &output.tokens {
-            self
-              .client
-              .log_message(MessageType::INFO, format!("[scanner] {}", token.print()))
-              .await;
-          }
+        match output {
+          Ok(_) => return,
+          Err(e) => e,
         }
-        output.errors
       }
       Err(error) => vec![error],
     };

@@ -3,7 +3,7 @@ use std::{
   panic, println,
   rc::Rc,
   sync::Mutex,
-  todo,
+  todo, unreachable,
 };
 
 use crate::{
@@ -18,25 +18,73 @@ use crate::{
 
 use super::{object::*, token::*, value::Value, vm::VM};
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Precedence {
   NONE,
-  PROGRAM,    // S -> E
-  EXPRESSION, // E -> A
-  ASSIGN,     // A -> O | NAME = E
-  LOR,        // O -> N | O or N
-  LAND,       // N -> C | N and C
-  COMPARISON, // C -> R | C == R
-  BOR,        // R -> X | R '|' X
-  BXOR,       // X -> D | X xor D
-  BAND,       // D -> M | D '&' M
-  SUM,        // M -> F | M + F
-  FACTOR,     // F -> U | F * U
-  UNARY,      // U -> P | -U | !U
-  POWER,      // P -> T | G ^ P
-  POSTFIX,    // T -> G | T++
-  GROUPING,   // G -> L | ( E )
-  CALL,       // L -> A | L() | L.L
-  ATOM,       // A -> V | NAME
+  ASSIGNMENT, // = += -= ...
+  OR,         // or
+  AND,        // and
+  EQUALITY,   // == !=
+  COMPARISON, // < > <= >=
+  BITWISE,    // & |
+  TERM,       // + -
+  FACTOR,     // * /
+  UNARY,      // ! - ++ --
+  POWER,      // ^
+  POSTFIX,    // ++ --
+  CALL,       // . ()
+  PRIMARY,
+}
+
+impl TryFrom<u8> for Precedence {
+  type Error = ();
+
+  fn try_from(value: u8) -> Result<Self, Self::Error> {
+    match value {
+      0 => Ok(Self::NONE),
+      1 => Ok(Self::ASSIGNMENT),
+      2 => Ok(Self::OR),
+      3 => Ok(Self::AND),
+      4 => Ok(Self::EQUALITY),
+      5 => Ok(Self::COMPARISON),
+      6 => Ok(Self::TERM),
+      7 => Ok(Self::FACTOR),
+      8 => Ok(Self::UNARY),
+      9 => Ok(Self::POWER),
+      10 => Ok(Self::POSTFIX),
+      11 => Ok(Self::CALL),
+      12 => Ok(Self::PRIMARY),
+      _ => Err(()),
+    }
+  }
+}
+
+impl TryFrom<Precedence> for u8 {
+  type Error = std::convert::Infallible;
+
+  fn try_from(value: Precedence) -> Result<Self, Self::Error> {
+    Ok(value as u8)
+  }
+}
+
+type ParseFn<'a> = fn(&mut Parser<'a>, can_assign: bool);
+
+struct ParseRule<'a> {
+  prefix: Option<ParseFn<'a>>,
+  infix: Option<ParseFn<'a>>,
+  postfix: Option<ParseFn<'a>>,
+  precedence: Precedence,
+}
+impl<'a> ParseRule<'a> {
+  fn new(
+    prefix: Option<ParseFn<'a>>,
+    infix: Option<ParseFn<'a>>,
+    postfix: Option<ParseFn<'a>>,
+    precedence: Precedence,
+  ) -> Self {
+    Self { prefix, infix, postfix, precedence }
+  }
 }
 
 enum AtomType {
@@ -55,12 +103,6 @@ enum ReturnSide {
   RHS,
 }
 
-struct ParseRule {
-  prefix: OpCode,
-  infix: OpCode,
-  postfix: OpCode,
-}
-
 pub struct Local {
   pub name: Symbol,
   pub depth: isize,
@@ -70,6 +112,11 @@ pub struct Local {
 pub enum FunctionType {
   Function,
   Script,
+}
+
+pub struct ParseOutput {
+  pub main: ObjFunction,
+  pub errors: Vec<ArduintErr>,
 }
 
 pub struct Compiler {
@@ -86,8 +133,8 @@ pub struct Parser<'a> {
   breaks_to_patch: Vec<Vec<usize>>, // Breaks must jump forward -> indirection
   continue_indices: Vec<usize>,     // We already know where these end up
 
-  pub is_valid_program: bool, // Global indicator of whether an error has been encountered
-  had_error: bool,            // Local indicator of errors (gets synced after a statement)
+  pub had_error: bool, // Global indicator of whether an error has been encountered
+  panic_mode: bool,    // Local indicator of errors (gets synced after a statement)
   is_in_loop: bool,
 
   global_state: &'a mut GlobalState,
@@ -124,21 +171,53 @@ impl Compiler {
 }
 
 impl<'a> Parser<'a> {
-  fn new(state: &'a mut GlobalState, scanner: Scanner) -> Self {
+  pub fn new(state: &'a mut GlobalState, tokens: Vec<Token>) -> Self {
     // Store the generated tokens into this Parser.
     let compiler = Compiler::new(&mut state.strings, FunctionType::Script, "");
     Self {
-      tokens: scanner.tokens,
+      tokens: tokens,
       index: 0,
       breaks_to_patch: Vec::new(),
       continue_indices: Vec::new(),
-      is_valid_program: true,
       had_error: false,
+      panic_mode: false,
       is_in_loop: false,
       global_state: state,
       compilers: vec![compiler],
       errors: Vec::new(),
     }
+  }
+
+  pub fn parse(mut self) -> ParseOutput {
+    self.expression(true);
+
+    let main: ObjFunction = self.end_compiler().expect("Main compiler should exist.");
+    ParseOutput { main, errors: self.errors }
+  }
+
+  fn unescape_str(s: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+
+    while let Some(c) = chars.next() {
+      if c == '\\' {
+        match chars.next() {
+          Some('n') => out.push('\n'),  // Single newline char (0x0A)
+          Some('r') => out.push('\r'),  // Single carriage return char (0x0D)
+          Some('t') => out.push('\t'),  // Single tab char (0x09)
+          Some('0') => out.push('\0'),  // Single null char (0x00)
+          Some('\\') => out.push('\\'), // Single backslash char
+          Some('"') => out.push('"'),
+          Some('\'') => out.push('\''),
+          Some(other) => return Err(format!("Unknown escape sequence: \\{}", other)),
+          None => return Err("Trailing backslash at end of string".to_string()),
+        }
+      } else {
+        out.push(c);
+      }
+    }
+
+    Ok(out)
   }
 
   fn current_compiler_mut(&mut self) -> &mut Compiler {
@@ -181,7 +260,7 @@ impl<'a> Parser<'a> {
     // Print generated chunk once finished if in debug mode
     if CMD_FLAGS.get().unwrap().debug_parser {
       println!(
-        "{}",
+        "\n{}\n",
         self.compilers.last().unwrap().function.chunk.print(&self.global_state.strings)
       );
     }
@@ -236,6 +315,16 @@ impl<'a> Parser<'a> {
     chunk.write_op(op2, line);
   }
 
+  fn emit_op_and_u8(&mut self, op: OpCode, byte: u8) {
+    let line = match self.previous_non_newline() {
+      Some(t) => t.line,
+      None => 0,
+    };
+    let chunk = self.current_chunk_mut();
+    chunk.write_op(op, line);
+    chunk.write_byte(byte, line);
+  }
+
   fn emit_op_u8(&mut self, op: u8) {
     let line = match self.previous_non_newline() {
       Some(t) => t.line,
@@ -264,14 +353,22 @@ impl<'a> Parser<'a> {
   }
 
   fn error_state(&mut self) {
+    self.panic_mode = true;
     self.had_error = true;
-    self.is_valid_program = false;
   }
   fn error_at_current(&mut self, message: &str) {
     self.error_state();
     self.errors.push(ArduintErr {
       kind: ErrorKind::Compile,
       span: self.peek().map(Span::from),
+      message: message.into(),
+    });
+  }
+  fn error_at_previous(&mut self, message: &str) {
+    self.error_state();
+    self.errors.push(ArduintErr {
+      kind: ErrorKind::Compile,
+      span: self.previous().map(Span::from),
       message: message.into(),
     });
   }
@@ -296,6 +393,7 @@ impl<'a> Parser<'a> {
     self.errors.push(ArduintErr::new(ErrorKind::Compile, message, Some(span)));
   }
 
+  /// Consumes a given tokenKind, skips whitespace on it's own
   fn consume(&mut self, expected: TokenKind, message: &str) -> bool {
     self.skip_whitespace();
 
@@ -315,7 +413,7 @@ impl<'a> Parser<'a> {
     self.peek().is_some_and(|t| t.kind == expected)
   }
 
-  fn check_cons(&mut self, expected: TokenKind) -> bool {
+  fn check_consuming(&mut self, expected: TokenKind) -> bool {
     if !self.check(expected) {
       false
     } else {
@@ -420,6 +518,8 @@ impl<'a> Parser<'a> {
       bytecode[index + 2] = offset as u8;
     }
   }
+
+  // ------------------------------ Compiling / Parsing ---------------------------------
 
   /// Hands back the index it which the local with the given name is stored. If it isn't stored already, returns -1.
   fn resolve_local(&mut self, name: &Token) -> isize {
@@ -527,5 +627,304 @@ impl<'a> Parser<'a> {
       self.emit_op(OpCode::DefineGlobal);
       self.emit_op_u8(global);
     }
+  }
+
+  /**
+   * Handles variable access and assignment, supporting both local and global
+   * variables.
+   *
+   * Logic:
+   *   - If a local variable with the given name exists, use it for get/set
+   * operations.
+   *   - If not, and the variable is being assigned (e.g., via '='), declare a new
+   * local or global variable depending on scope and permissions.
+   *   - If not assigned and the variable does not exist, assume it's a global and
+   * register it.
+   *   - Handles prefix and postfix increment/decrement, as well as compound
+   * assignments (e.g., +=, -=).
+   *
+   * Parameters:
+   *   - parser: The parser context.
+   *   - name: The token representing the variable name.
+   *   - canAssign: Whether assignment is allowed in this context.
+   *   - canDeclareVar: Whether new variable declarations are allowed in this
+   * context.
+   * Returns: whether the result can be popped
+   */
+  fn named_variable(&mut self, name: &Token, can_declare: bool) -> bool {
+    let mut get_op: OpCode;
+    let mut set_op: OpCode;
+
+    let arg = self.resolve_local(name);
+    let is_local_initialisation: bool = false;
+    let can_pop_result: bool = false;
+
+    // 1) Local exists -> that local
+    // 2) assignment -> new local / global
+    // 3) else -> Assume it's a global
+    todo!();
+  }
+
+  /// @brief Parses an identifier (and any ++/+=/= exprs next to it)
+  /// @param parser parser
+  /// @param name name of the identifier
+  /// @param canAssign whether assignment is allowed in the current context
+  /// @param canDeclareVar whether a new variable can be made in the current
+  /// context
+  /// @return whether the result can be popped
+  fn identifier(&mut self, name: &Token, can_declare: bool) -> bool {
+    if name.kind != TokenKind::Identifier {
+      self.error_from_token(name, "Expected a variable.");
+      return false;
+    }
+
+    self.named_variable(name, can_declare)
+  }
+
+  fn argument_list(&mut self) -> u8 {
+    self.skip_whitespace();
+    let mut arg_count = 0;
+
+    if !self.check(TokenKind::RightRoundBracket) {
+      loop {
+        self.expression(false);
+        self.skip_whitespace();
+
+        if arg_count == 255 {
+          self.error_at_current("Can't have more than 255 arguments.");
+        }
+
+        arg_count += 1;
+        if !self.check_consuming(TokenKind::Comma) {
+          break;
+        }
+      }
+    }
+
+    self.consume(TokenKind::RightRoundBracket, "Expect ')' after argument list.");
+    arg_count
+  }
+
+  fn call(&mut self) {
+    let arg_count = self.argument_list();
+    self.emit_op_and_u8(OpCode::Call, arg_count);
+  }
+
+  //---------------------------- Expressions -------------------------------
+
+  fn get_rule(kind: TokenKind) -> ParseRule<'a> {
+    match kind {
+      TokenKind::LeftRoundBracket => {
+        ParseRule::new(Some(Parser::grouping), None, None, Precedence::NONE)
+      }
+      TokenKind::Not => ParseRule::new(Some(Parser::unary), None, None, Precedence::UNARY),
+      TokenKind::Plus => {
+        ParseRule::new(Some(Parser::unary), Some(Parser::binary), None, Precedence::TERM)
+      }
+      TokenKind::Minus => {
+        ParseRule::new(Some(Parser::unary), Some(Parser::binary), None, Precedence::TERM)
+      }
+      TokenKind::Slash => ParseRule::new(None, Some(Parser::binary), None, Precedence::FACTOR),
+      TokenKind::Star => ParseRule::new(None, Some(Parser::binary), None, Precedence::FACTOR),
+      TokenKind::Power => ParseRule::new(None, Some(Parser::binary), None, Precedence::POWER),
+      TokenKind::And => ParseRule::new(None, Some(Parser::binary), None, Precedence::BITWISE),
+      TokenKind::Or => ParseRule::new(None, Some(Parser::binary), None, Precedence::BITWISE),
+      TokenKind::Number
+      | TokenKind::False
+      | TokenKind::True
+      | TokenKind::Null
+      | TokenKind::String => ParseRule::new(Some(Parser::value), None, None, Precedence::PRIMARY),
+      TokenKind::EqualsEquals => {
+        ParseRule::new(None, Some(Parser::binary), None, Precedence::EQUALITY)
+      }
+      TokenKind::NotEquals => {
+        ParseRule::new(None, Some(Parser::binary), None, Precedence::EQUALITY)
+      }
+      TokenKind::Less => ParseRule::new(None, Some(Parser::binary), None, Precedence::COMPARISON),
+      TokenKind::Greater => {
+        ParseRule::new(None, Some(Parser::binary), None, Precedence::COMPARISON)
+      }
+      TokenKind::LessEquals => {
+        ParseRule::new(None, Some(Parser::binary), None, Precedence::COMPARISON)
+      }
+      TokenKind::GreaterEquals => {
+        ParseRule::new(None, Some(Parser::binary), None, Precedence::COMPARISON)
+      }
+
+      _ => ParseRule::new(None, None, None, Precedence::NONE),
+    }
+  }
+
+  fn value(&mut self, can_declare: bool) {
+    let token = self.previous().unwrap();
+    let token_span: Span = token.into();
+
+    let value: Value = match token.kind {
+      TokenKind::Number => Value::Number(token.lexeme.parse::<f64>().unwrap_or(0.0)),
+      TokenKind::True => Value::Bool(true),
+      TokenKind::False => Value::Bool(false),
+      TokenKind::Null => Value::Null,
+      TokenKind::String => {
+        let str = match Parser::unescape_str(&token.lexeme) {
+          Ok(s) => s,
+          Err(e) => {
+            self.error_from_span(token_span, &e);
+            return;
+          }
+        };
+        Value::String(self.global_state.strings.intern(&str))
+      }
+      _ => {
+        self.error_from_span(token_span, &format!("Cannot parse a value from '{}'.", token.lexeme));
+        return;
+      }
+    };
+
+    let constants = self.current_chunk().constants.len();
+    if constants < u8::MAX as usize {
+      self.emit_op_and_u8(OpCode::Constant8, constants as u8);
+    } else if constants < u16::MAX as usize {
+      self.emit_op(OpCode::Constant16);
+      self.emit_op_u16(constants as u16);
+    } else {
+      self.error_from_span(token_span, "Too many constants.");
+    }
+
+    self.current_chunk_mut().write_constant(value);
+  }
+
+  fn unary(&mut self, can_declare: bool) {
+    // Get operator kind and span
+    let token: &Token = self.previous().unwrap(); // Token has been checked in expression()
+    let (op_kind, op_span) = (token.kind, Span::from(token));
+
+    // Compile the operand
+    self.parse_precedence(Precedence::UNARY, can_declare);
+
+    // Emit the operator instruction
+    match op_kind {
+      TokenKind::Minus => self.emit_op(OpCode::Negate),
+      TokenKind::Not => self.emit_op(OpCode::Not),
+      TokenKind::Plus => {
+        self.error_from_span(
+          op_span,
+          "Putting a '+' in front of a value is unneccesary and does nothing.",
+        );
+        return;
+      }
+      _ => unreachable!(), // Unreachable, this fn will only be called on valid tokens
+    }
+  }
+
+  fn grouping(&mut self, can_declare: bool) {
+    self.expression(can_declare);
+    self.consume(TokenKind::RightRoundBracket, "Expected a ')' after a grouping.");
+  }
+
+  fn binary(&mut self, can_declare: bool) {
+    let token: &Token = self.previous().unwrap();
+    let (op_kind, op_span) = (token.kind, Span::from(token));
+
+    // We get the parse rule of the operator of the infix binary op
+    let rule: ParseRule<'_> = Parser::get_rule(op_kind);
+
+    // We parse the right hand side, with some more/less precedence depending on the op.
+    let rhs_precedence: Precedence = if op_kind == TokenKind::Power {
+      (rule.precedence as u8 - 1).try_into().unwrap()
+    } else {
+      (rule.precedence as u8 + 1).try_into().unwrap()
+    };
+
+    self.parse_precedence(rhs_precedence, can_declare);
+
+    match op_kind {
+      TokenKind::Plus => self.emit_op(OpCode::Add),
+      TokenKind::Minus => self.emit_op(OpCode::Subtract),
+      TokenKind::Star => self.emit_op(OpCode::Multiply),
+      TokenKind::Slash => self.emit_op(OpCode::Divide),
+      TokenKind::Power => self.emit_op(OpCode::Power),
+      TokenKind::And => self.emit_op(OpCode::And),
+      TokenKind::Or => self.emit_op(OpCode::Or),
+      TokenKind::Less => self.emit_op(OpCode::Less),
+      TokenKind::LessEquals => self.emit_op(OpCode::LessOrEqual),
+      TokenKind::Greater => self.emit_op(OpCode::Greater),
+      TokenKind::GreaterEquals => self.emit_op(OpCode::GreaterOrEqual),
+      TokenKind::NotEquals => self.emit_op(OpCode::NotEquals),
+      TokenKind::EqualsEquals => self.emit_op(OpCode::Equals),
+      _ => unreachable!(),
+    }
+  }
+
+  ///Parses an expression and leaves it's value on the stack.
+  fn expression(&mut self, can_declare: bool) {
+    self.parse_precedence(Precedence::ASSIGNMENT, can_declare)
+  }
+
+  fn parse_precedence(&mut self, precedence: Precedence, can_declare: bool) {
+    // PREFIX ___________________
+    self.skip_whitespace();
+
+    // Get token kind
+    let token_kind = match self.next() {
+      None => {
+        self.error_at_previous("Expected an expression.");
+        return;
+      }
+      Some(t) => t.kind,
+    };
+
+    // Get rule
+    let rule: ParseRule<'_> = Parser::get_rule(token_kind);
+
+    // Parse prefix
+    let Some(prefix_rule) = rule.prefix else {
+      self.error_at_current("Expected an expression.");
+      return;
+    };
+
+    prefix_rule(self, can_declare);
+
+    // INFIX ____________________
+
+    // While the precedence of this call is lower than the precedence of the infix operator, parse infix
+    loop {
+      self.skip_whitespace();
+      let Some(current) = self.peek() else {
+        break;
+      };
+      let current_rule = Parser::get_rule(current.kind);
+
+      if precedence as u8 > current_rule.precedence as u8 {
+        break;
+      }
+
+      self.next();
+
+      match current_rule.infix {
+        None => break,
+        Some(r) => r(self, can_declare),
+      }
+    }
+
+    // POSTFIX __________________
+    self.skip_whitespace();
+
+    // Try getting token kind
+    let token_kind = match self.peek() {
+      None => return,
+      Some(t) => t.kind,
+    };
+
+    // Get rule
+    let rule: ParseRule<'_> = Parser::get_rule(token_kind);
+
+    // Parse postfix potentially
+    let Some(postfix_rule) = rule.postfix else {
+      return;
+    };
+
+    // If there is a postfix operator, parse it
+    self.next();
+    postfix_rule(self, can_declare);
   }
 }

@@ -75,10 +75,11 @@ pub struct CallFrame {
 /// - Definitions
 /// - Whether Arduino capabalities are needed
 pub struct GlobalState {
-  pub strings: Interner,
+  pub interner: Interner,
   pub globals: HashSet<Symbol>,
   pub definitions: HashMap<Symbol, Vec<Token>>,
   pub declared_globals: HashSet<Symbol>,
+  pub needs_arduino: bool,
 }
 
 pub struct VM {
@@ -96,10 +97,11 @@ pub struct VM {
 impl GlobalState {
   pub fn new() -> Self {
     Self {
-      strings: Interner::new(),
+      interner: Interner::new(),
       globals: HashSet::new(),
       definitions: HashMap::new(),
       declared_globals: HashSet::new(),
+      needs_arduino: false,
     }
   }
 }

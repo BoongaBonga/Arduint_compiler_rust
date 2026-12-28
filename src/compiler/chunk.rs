@@ -1,7 +1,7 @@
 use num_enum::{IntoPrimitive, TryFromPrimitive};
 use std::{
   fmt::{Display, Error, Write},
-  todo, u32,
+  todo, u32, writeln,
 };
 
 use crate::compiler::object::Interner;
@@ -28,6 +28,7 @@ pub enum OpCode {
   Print,        // Print stacktop wo popping to console
 
   JumpIfFalse, // Jump if stackTop = false without popping (u16, fw)
+  JumpIfTrue,  // Jump if stackTop = true without popping (u16, fw)
   Jump,        // Jump forward u16 offset
   Loop,        // Jump backward u16 offset
 
@@ -118,7 +119,7 @@ fn jump_instruction(
 ) -> usize {
   let mut jump = (chunk.bytecode[offset + 1] as isize) << 8;
   jump |= chunk.bytecode[offset + 2] as isize;
-  let _ = write!(s, "{:16} {:4} -> {:4}", name, offset, offset as isize + 3 + sign * jump);
+  let _ = writeln!(s, "{:16} {:4} -> {:<4}", name, offset, offset as isize + 3 + sign * jump);
   offset + 3
 }
 
@@ -183,6 +184,7 @@ impl Chunk {
 
         OpCode::Jump => jump_instruction(&mut s, "OP_JUMP", 1, self, offset),
         OpCode::JumpIfFalse => jump_instruction(&mut s, "OP_JUMP_IF_FALSE", 1, self, offset),
+        OpCode::JumpIfTrue => jump_instruction(&mut s, "OP_JUMP_IF_TRUE", 1, self, offset),
         OpCode::Loop => jump_instruction(&mut s, "OP_LOOP", -1, self, offset),
 
         OpCode::Assign => simple_instruction(&mut s, "OP_ASSIGN", offset),

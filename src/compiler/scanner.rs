@@ -36,7 +36,7 @@ impl<'a, 'b> Scanner<'a, 'b> {
     Self {
       tokens: Vec::new(),
       definitions: &mut state.definitions,
-      interner: &mut state.strings,
+      interner: &mut state.interner,
       source,
       start: 0,
       current: 0,
@@ -200,7 +200,7 @@ impl<'a, 'b> Scanner<'a, 'b> {
   fn make_token(&mut self, kind: TokenKind) -> Token {
     Token {
       kind,
-      lexeme: self.current_lexeme().to_string(),
+      lexeme: self.interner.intern(self.current_lexeme()),
       line: self.line,
       col: self.col_start,
       length: (self.current - self.start) as u32,
@@ -296,7 +296,7 @@ impl<'a, 'b> Scanner<'a, 'b> {
         TokenKind::Identifier => {
           // Check if the identifier is a definition
           let local_definition: Option<&Vec<Token>> =
-            self.definitions.get(&self.interner.intern(&token.lexeme));
+            self.definitions.get(&token.lexeme);
           match local_definition {
             None => (),
             Some(loc_def) => {
@@ -314,7 +314,7 @@ impl<'a, 'b> Scanner<'a, 'b> {
     }
 
     // And finally don't forget to register the definition
-    self.definitions.insert(self.interner.intern(&name_token.lexeme), definition);
+    self.definitions.insert(name_token.lexeme, definition);
 
     Ok(())
   }
@@ -531,7 +531,7 @@ impl<'a, 'b> Scanner<'a, 'b> {
       }
 
       // Check whether it's a definition and has been defined
-      let def = self.definitions.get(&self.interner.intern(&token.lexeme));
+      let def = self.definitions.get(&token.lexeme);
       let Some(definition) = def else {
         return Ok(token); // If not it's a regular identifier
       };
@@ -648,7 +648,10 @@ impl<'a, 'b> Scanner<'a, 'b> {
     // Print output perhaps
     if CMD_FLAGS.get().expect("Should initialise flags before compilation.").debug_scanner {
       for token in &tokens {
-        print!("[{}] ", token.print());
+        print!("[{}] ", token.print(&self.interner));
+        if token.kind == TokenKind::Newline {
+          print!("\n");
+        }
       }
     }
 
@@ -665,7 +668,7 @@ mod tests {
 
   fn scan_test(source: &str) -> ScanOutput {
     let mut state: GlobalState = GlobalState::new();
-    let mut scanner: Scanner<'_, '_> = Scanner::new(&mut state, source);
+    let scanner: Scanner<'_, '_> = Scanner::new(&mut state, source);
     scanner.scan()
   }
   fn make_kind_vec(tokens: Vec<Token>) -> Vec<TokenKind> {

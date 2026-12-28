@@ -1,3 +1,7 @@
+use std::format;
+
+use crate::compiler::object::{Interner, Symbol};
+
 const LEXEMES: [&str; 76] = [
   "IDENTIFIER",
   "NUMBER",
@@ -179,19 +183,19 @@ pub enum TokenKind {
 #[derive(Debug, Clone)]
 pub struct Token {
   pub kind: TokenKind,
-  pub lexeme: String,
+  pub lexeme: Symbol,
   pub line: u32,
   pub col: u32,
   pub length: u32,
 }
 
 impl Token {
-  pub fn print(&self) -> String {
+  pub fn print(&self, interner: &Interner) -> String {
     let kind = LEXEMES.get(self.kind as usize).copied().unwrap_or("UNKNOWN");
 
     match self.kind {
       TokenKind::Identifier | TokenKind::Number | TokenKind::String => {
-        return format!("{kind} '{}'", self.lexeme);
+        format!("{kind} '{}'", interner.resolve(self.lexeme))
       }
       _ => format!("{kind}"),
     }
@@ -234,13 +238,21 @@ impl Token {
 
 #[cfg(test)]
 mod tests {
+  use crate::compiler::object::Interner;
+
   use super::{Token, TokenKind};
 
   #[test]
   fn print_formats_token_kind_lexeme_and_location() {
-    let token =
-      Token { kind: TokenKind::Identifier, lexeme: "led".into(), line: 2, col: 4, length: 3 };
+    let mut interner: Interner = Interner::new();
+    let token: Token = Token {
+      kind: TokenKind::Identifier,
+      lexeme: interner.intern("led"),
+      line: 2,
+      col: 4,
+      length: 3,
+    };
 
-    assert_eq!(token.print(), "IDENTIFIER 'led'");
+    assert_eq!(token.print(&interner), "IDENTIFIER 'led'");
   }
 }

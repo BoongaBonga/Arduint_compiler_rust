@@ -144,15 +144,10 @@ pub struct Parser<'a> {
 }
 
 impl Compiler {
-  fn new(interner: &mut Interner, kind: FunctionType, name: &str) -> Self {
+  fn new(interner: &mut Interner, kind: FunctionType, name: Symbol) -> Self {
     let initial_local = Local { name: interner.intern(""), depth: 0 };
 
-    Self {
-      kind,
-      function: ObjFunction::new(interner.intern(name), 0),
-      locals: vec![initial_local],
-      scope_depth: 0,
-    }
+    Self { kind, function: ObjFunction::new(name, 0), locals: vec![initial_local], scope_depth: 0 }
   }
 
   /// Adds a local to the current compiler's locals
@@ -173,7 +168,8 @@ impl Compiler {
 impl<'a> Parser<'a> {
   pub fn new(state: &'a mut GlobalState, tokens: Vec<Token>) -> Self {
     // Store the generated tokens into this Parser.
-    let compiler = Compiler::new(&mut state.strings, FunctionType::Script, "");
+    let name = state.interner.intern("");
+    let compiler = Compiler::new(&mut state.interner, FunctionType::Script, name);
     Self {
       tokens: tokens,
       index: 0,
@@ -186,13 +182,6 @@ impl<'a> Parser<'a> {
       compilers: vec![compiler],
       errors: Vec::new(),
     }
-  }
-
-  pub fn parse(mut self) -> ParseOutput {
-    self.expression(true);
-
-    let main: ObjFunction = self.end_compiler().expect("Main compiler should exist.");
-    ParseOutput { main, errors: self.errors }
   }
 
   fn unescape_str(s: &str) -> Result<String, String> {
@@ -237,17 +226,17 @@ impl<'a> Parser<'a> {
   fn start_compiler(&mut self, kind: FunctionType) {
     let name = if kind == FunctionType::Function {
       match self.previous() {
-        Some(token) => token.lexeme.clone(),
+        Some(token) => token.lexeme,
         None => {
           self.error_at_current("Expected a function name before starting its compiler.");
           return;
         }
       }
     } else {
-      String::new()
+      self.global_state.interner.intern("")
     };
 
-    let compiler = Compiler::new(&mut self.global_state.strings, kind, &name);
+    let compiler = Compiler::new(&mut self.global_state.interner, kind, name);
     self.compilers.push(compiler);
   }
 
@@ -261,7 +250,7 @@ impl<'a> Parser<'a> {
     if CMD_FLAGS.get().unwrap().debug_parser {
       println!(
         "\n{}\n",
-        self.compilers.last().unwrap().function.chunk.print(&self.global_state.strings)
+        self.compilers.last().unwrap().function.chunk.print(&self.global_state.interner)
       );
     }
 
@@ -373,12 +362,14 @@ impl<'a> Parser<'a> {
     });
   }
   fn error_unexpected_token(&mut self, token: &Token) {
-    self.error_state();
+    let lexeme: &str = self.global_state.interner.resolve(token.lexeme);
+
     self.errors.push(ArduintErr::new(
       ErrorKind::Compile,
-      format!("Unexpected token: '{}'.", token.lexeme),
+      format!("Unexpected token: '{}'.", lexeme),
       Some(token.into()),
     ));
+    self.error_state();
   }
   fn default_error(&mut self, message: &str) {
     self.error_state();
@@ -526,9 +517,7 @@ impl<'a> Parser<'a> {
     let mut error: bool = false;
     // Loop through locals, checking if this name is already present
     for (i, local) in self.current_compiler().locals.iter().enumerate().rev() {
-      let local_name: &str = self.global_state.strings.resolve(local.name);
-
-      if name.lexeme == local_name {
+      if name.lexeme == local.name {
         // If it is, also check if this is in the identifier's initialisation.
         if local.depth == -1 {
           error = true;
@@ -545,8 +534,8 @@ impl<'a> Parser<'a> {
 
   /// Returns whether or not this global exists already. (whether or not it's declared already)
   fn global_exists(&mut self, name: &Token) -> bool {
-    let name = self.global_state.strings.intern(&name.lexeme);
-    self.global_state.globals.contains(&name) || self.global_state.declared_globals.contains(&name)
+    self.global_state.globals.contains(&name.lexeme)
+      || self.global_state.declared_globals.contains(&name.lexeme)
   }
 
   /// Returns a constant table index from an identifier token.
@@ -577,8 +566,7 @@ impl<'a> Parser<'a> {
 
     // Check if there's already a variable with this name?
 
-    let symbol = self.global_state.strings.intern(&name.lexeme);
-    let result = self.compilers.last_mut().unwrap().add_local(symbol, name);
+    let result = self.compilers.last_mut().unwrap().add_local(name.lexeme, name);
     if let Err(error) = result {
       self.error_state();
       self.errors.push(error);
@@ -600,8 +588,7 @@ impl<'a> Parser<'a> {
         panic!("Cannot call parse_variable without token in front.");
       };
 
-      let name = self.global_state.strings.intern(&name.lexeme);
-      self.identifier_constant(name)
+      self.identifier_constant(name.lexeme)
     }
   }
 
@@ -750,6 +737,8 @@ impl<'a> Parser<'a> {
       TokenKind::GreaterEquals => {
         ParseRule::new(None, Some(Parser::binary), None, Precedence::COMPARISON)
       }
+      TokenKind::AndAnd => ParseRule::new(None, Some(Parser::and), None, Precedence::AND),
+      TokenKind::OrOr => ParseRule::new(None, Some(Parser::or), None, Precedence::OR),
 
       _ => ParseRule::new(None, None, None, Precedence::NONE),
     }
@@ -758,24 +747,25 @@ impl<'a> Parser<'a> {
   fn value(&mut self, can_declare: bool) {
     let token = self.previous().unwrap();
     let token_span: Span = token.into();
+    let token_lexeme = self.global_state.interner.resolve(token.lexeme);
 
     let value: Value = match token.kind {
-      TokenKind::Number => Value::Number(token.lexeme.parse::<f64>().unwrap_or(0.0)),
+      TokenKind::Number => Value::Number(token_lexeme.parse::<f64>().unwrap_or(0.0)),
       TokenKind::True => Value::Bool(true),
       TokenKind::False => Value::Bool(false),
       TokenKind::Null => Value::Null,
       TokenKind::String => {
-        let str = match Parser::unescape_str(&token.lexeme) {
+        let str = match Parser::unescape_str(&token_lexeme) {
           Ok(s) => s,
           Err(e) => {
             self.error_from_span(token_span, &e);
             return;
           }
         };
-        Value::String(self.global_state.strings.intern(&str))
+        Value::String(self.global_state.interner.intern(&str))
       }
       _ => {
-        self.error_from_span(token_span, &format!("Cannot parse a value from '{}'.", token.lexeme));
+        self.error_from_span(token_span, &format!("Cannot parse a value from '{}'.", token_lexeme));
         return;
       }
     };
@@ -855,6 +845,28 @@ impl<'a> Parser<'a> {
     }
   }
 
+  fn and(&mut self, can_declare: bool) {
+    // If false, immediately jump to end. The result of the and will then be the top stack value
+    let end_jump: usize = self.emit_jump(OpCode::JumpIfFalse);
+
+    // If true, check if other side is also true and return the result of the 2nd branch
+    self.emit_op(OpCode::Pop);
+    self.parse_precedence(Precedence::AND, can_declare);
+
+    self.patch_jump(end_jump);
+  }
+
+  fn or(&mut self, can_declare: bool) {
+    // If true, immediately jump to end. The result of the and will then be the top stack value
+    let end_jump: usize = self.emit_jump(OpCode::JumpIfTrue);
+
+    // If false, check if other side is also true and return the result of the 2nd branch
+    self.emit_op(OpCode::Pop);
+    self.parse_precedence(Precedence::OR, can_declare);
+
+    self.patch_jump(end_jump);
+  }
+
   ///Parses an expression and leaves it's value on the stack.
   fn expression(&mut self, can_declare: bool) {
     self.parse_precedence(Precedence::ASSIGNMENT, can_declare)
@@ -867,7 +879,7 @@ impl<'a> Parser<'a> {
     // Get token kind
     let token_kind = match self.next() {
       None => {
-        self.error_at_previous("Expected an expression.");
+        self.error_at_previous("Expected an expression. (found no token)");
         return;
       }
       Some(t) => t.kind,
@@ -878,7 +890,7 @@ impl<'a> Parser<'a> {
 
     // Parse prefix
     let Some(prefix_rule) = rule.prefix else {
-      self.error_at_current("Expected an expression.");
+      self.error_at_current("Expected an expression. (found no valid rule)");
       return;
     };
 
@@ -926,5 +938,209 @@ impl<'a> Parser<'a> {
     // If there is a postfix operator, parse it
     self.next();
     postfix_rule(self, can_declare);
+  }
+
+  //---------------------------- Statements -------------------------------
+
+  fn expression_statement(&mut self, can_declare: bool) {
+    self.expression(can_declare);
+    self.emit_op(OpCode::Pop);
+    self.check_consuming(TokenKind::PointComma); // Maybe consume ';'
+  }
+
+  fn block(&mut self) {
+    self.next(); // Consume '{'
+    loop {
+      self.skip_whitespace();
+      if self.is_at_end() || self.check(TokenKind::RightSquigglyBracket) {
+        break;
+      }
+      self.declaration();
+    }
+    self.consume(TokenKind::RightSquigglyBracket, "Expect '}' after a block.");
+  }
+
+  fn function(&mut self, kind: FunctionType) {
+    self.start_compiler(kind);
+    self.begin_scope(); // No need for endScope(), compiler exits once fn is done
+
+    self.consume(TokenKind::LeftRoundBracket, "Expect '(' after function name.");
+    self.skip_whitespace();
+
+    if !self.check(TokenKind::RightRoundBracket) {
+      loop {
+        let current: &mut Compiler = self.current_compiler_mut();
+        current.function.arity += 1;
+        if current.function.arity > 255 {
+          self.error_at_current("Can't have more than 255 parameters.");
+        }
+
+        self.consume(TokenKind::Identifier, "Expect parameter name.");
+
+        let constant: usize = self.parse_variable();
+        self.define_variable(constant as u8);
+
+        self.skip_whitespace();
+        if !self.check_consuming(TokenKind::Comma) {
+          break;
+        }
+      }
+    }
+
+    self.consume(TokenKind::RightRoundBracket, "Expected ')' after parameters.");
+    self.block();
+
+    // Get the compiled function and revert to old function
+    let function = self.end_compiler().unwrap();
+    let constant = self.current_chunk_mut().write_constant(Value::Function(Rc::new(function)));
+    self.emit_8_or_16_bytes(constant as u16, OpCode::Constant8, OpCode::Constant16);
+  }
+
+  fn function_declaration(&mut self) {
+    self.next(); // Consume 'function'
+    self.consume(TokenKind::Identifier, "Expected function name after 'function'.");
+    let global: usize = self.parse_variable();
+
+    if self.current_compiler().scope_depth == 0 {
+      let name: &Token = self.previous().unwrap();
+      self.global_state.declared_globals.insert(name.lexeme);
+    }
+
+    // Initialise function so that even local functions can be recursive
+    self.mark_initialised();
+
+    // Leaves function object on top of the stack
+    self.function(FunctionType::Function);
+    // Store the function (stacktop) inside of our global
+    self.define_variable(global as u8);
+  }
+
+  fn set_pin_statement(&mut self) {
+    self.next(); // Consume 'setPin'
+    self.expression(true); // Consume pin
+    self.consume(TokenKind::To, "Expected 'to' after pin number.");
+    self.expression(true); // Consume value
+    self.emit_op(OpCode::Setpin);
+    self.global_state.needs_arduino = true;
+  }
+
+  fn delay_statement(&mut self) {
+    self.next(); // Consume 'delay'
+    self.expression(true); // Get delay amount
+
+    let Some(next) = self.next() else {
+      self.error_at_current("Expected a time unit after the delay amount. (s, ms, ...)");
+      return;
+    };
+
+    let delay_op: OpCode = match next.kind {
+      TokenKind::Hours => OpCode::DelayH,
+      TokenKind::Minutes => OpCode::DelayM,
+      TokenKind::Seconds => OpCode::DelayS,
+      TokenKind::Milliseconds => OpCode::DelayMs,
+      TokenKind::Microseconds => OpCode::DelayMicros,
+      _ => {
+        self.error_at_previous("Expected a time unit after the delay amount. (s, ms, ...)");
+        return;
+      }
+    };
+    self.emit_op(delay_op);
+  }
+
+  fn print_statement(&mut self) {
+    self.next(); // Consume 'print'
+    self.expression(true); // Parse the print expression
+    self.emit_op(OpCode::Print); // Print the result
+    self.check_consuming(TokenKind::PointComma); // Maybe consume ';'
+  }
+
+  fn if_statement(&mut self) {
+    self.next(); // Consume 'if'
+    self.expression(true); // Condition Expr
+    self.consume(TokenKind::Then, "Expected 'then' after if condition.");
+
+    let then_jmp: usize = self.emit_jump(OpCode::JumpIfFalse); // Skip if if false
+    self.emit_op(OpCode::Pop); // Pop Condition in If branch
+
+    self.statement(false); // If statement branch
+
+    let else_jmp: usize = self.emit_jump(OpCode::Jump); // Jump over else stmt if cond == true
+
+    self.patch_jump(then_jmp); // Jump here if false
+    self.emit_op(OpCode::Pop);
+    self.skip_whitespace();
+    // Optionally parse an else branch
+    if self.check_consuming(TokenKind::Else) {
+      self.statement(false);
+    }
+
+    self.patch_jump(else_jmp); // Jump here to skip else if true
+  }
+
+  fn statement(&mut self, can_declare: bool) {
+    self.skip_whitespace();
+
+    let Some(token) = self.peek() else {
+      return;
+    };
+
+    // match on peek
+    match token.kind {
+      TokenKind::If => self.if_statement(),
+      TokenKind::Print => self.print_statement(),
+      _ => self.expression_statement(can_declare),
+    }
+  }
+
+  fn declaration(&mut self) {
+    self.statement(true);
+  }
+
+  fn synchronize(&mut self) {
+    self.panic_mode = false;
+    while !self.is_at_end() {
+      if self.check_consuming(TokenKind::PointComma) || self.check_consuming(TokenKind::Newline) {
+        break;
+      }
+
+      match self.peek().unwrap().kind {
+        TokenKind::Function
+        | TokenKind::Print
+        | TokenKind::Define
+        | TokenKind::For
+        | TokenKind::If
+        | TokenKind::While
+        | TokenKind::Do
+        | TokenKind::Break
+        | TokenKind::Continue
+        | TokenKind::Switch
+        | TokenKind::Loop
+        | TokenKind::Return
+        | TokenKind::Setpin
+        | TokenKind::Readpin
+        | TokenKind::Delay
+        | TokenKind::LeftSquigglyBracket
+        | TokenKind::RightRoundBracket
+        | TokenKind::RightSquigglyBracket => return, // Found new statement start
+        _ => {
+          self.next();
+          continue;
+        }
+      }
+    }
+    self.skip_whitespace();
+  }
+
+  pub fn parse(mut self) -> ParseOutput {
+    while !self.is_at_end() {
+      self.declaration();
+
+      if self.panic_mode {
+        self.synchronize();
+      }
+    }
+
+    let main: ObjFunction = self.end_compiler().expect("Main compiler should exist.");
+    ParseOutput { main, errors: self.errors }
   }
 }

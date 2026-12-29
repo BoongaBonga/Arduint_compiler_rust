@@ -6,6 +6,8 @@ use std::{
   todo, unreachable,
 };
 
+use tower_lsp::jsonrpc::IntoResponse;
+
 use crate::{
   cmd_line_flags::CMD_FLAGS,
   compiler::{
@@ -126,12 +128,19 @@ pub struct Compiler {
   scope_depth: usize,
 }
 
+struct LoopContext {
+  breaks_to_patch: Vec<usize>,
+  continues_to_patch: Vec<usize>,
+  continue_target: Option<usize>,
+  scope_depth: usize,
+  compiler_depth: usize,
+}
+
 pub struct Parser<'a> {
   tokens: Vec<Token>,
   index: usize,
 
-  breaks_to_patch: Vec<Vec<usize>>, // Breaks must jump forward -> indirection
-  continue_indices: Vec<usize>,     // We already know where these end up
+  loops: Vec<LoopContext>,
 
   pub had_error: bool, // Global indicator of whether an error has been encountered
   panic_mode: bool,    // Local indicator of errors (gets synced after a statement)
@@ -173,8 +182,7 @@ impl<'a> Parser<'a> {
     Self {
       tokens: tokens,
       index: 0,
-      breaks_to_patch: Vec::new(),
-      continue_indices: Vec::new(),
+      loops: Vec::new(),
       had_error: false,
       panic_mode: false,
       is_in_loop: false,
@@ -221,6 +229,10 @@ impl<'a> Parser<'a> {
   }
   fn current_chunk(&self) -> &Chunk {
     &self.compilers.last().unwrap().function.chunk
+  }
+
+  fn current_bytecode_offset(&self) -> usize {
+    self.current_chunk().bytecode.len()
   }
 
   fn start_compiler(&mut self, kind: FunctionType) {
@@ -423,13 +435,13 @@ impl<'a> Parser<'a> {
   fn emit_jump(&mut self, instruction: OpCode) -> usize {
     self.emit_op(instruction);
     self.emit_ops(OpCode::Error, OpCode::Error);
-    self.current_chunk().bytecode.len() - 2
+    self.current_bytecode_offset() - 2
   }
 
   /// Patches a previously emitted jump instruction. Takes the returned offset of the emit_jump()
   fn patch_jump(&mut self, offset: usize) {
     // -2 to adjust for the bytecode for the jump offset itself.
-    let jump = self.current_chunk().bytecode.len() - offset - 2;
+    let jump = self.current_bytecode_offset() - offset - 2;
 
     if jump > u16::MAX as usize {
       self.error_at_current("Too much code to jump over.");
@@ -487,27 +499,77 @@ impl<'a> Parser<'a> {
     }
   }
 
-  fn enter_loop(&mut self, continue_index: usize) {
-    self.breaks_to_patch.push(Vec::new());
-    self.continue_indices.push(continue_index);
+  fn enter_loop(&mut self, continue_target: Option<usize>) {
+    self.loops.push(LoopContext {
+      breaks_to_patch: Vec::new(),
+      continues_to_patch: Vec::new(),
+      continue_target,
+      scope_depth: self.current_compiler().scope_depth,
+      compiler_depth: self.compilers.len(),
+    });
   }
 
-  fn exit_loop(&mut self, break_index: usize) {
-    let Some(break_vec) = self.breaks_to_patch.pop() else {
+  fn set_continue_target(&mut self, continue_target: usize) {
+    let Some(loop_context) = self.loops.last_mut() else {
+      self.default_error("Tried setting continue target outside of a loop.");
+      return;
+    };
+
+    loop_context.continue_target = Some(continue_target);
+    let continues_to_patch = std::mem::take(&mut loop_context.continues_to_patch);
+    for offset in continues_to_patch {
+      self.patch_jump(offset);
+    }
+  }
+
+  fn exit_loop(&mut self) {
+    let Some(loop_context) = self.loops.pop() else {
       self.default_error("Tried exiting non-existing loop.");
       return;
     };
-    self.continue_indices.pop();
 
-    // Loop through the break indices to patch
-    for index in break_vec {
-      // Calculate offset (We can safely assume jump < u16::MAX since loops can't be
-      // that big) to jump forward to
-      let offset: usize = break_index - index - 2;
-      let bytecode = &mut self.current_chunk_mut().bytecode;
-      bytecode[index + 1] = (offset >> 8) as u8;
-      bytecode[index + 2] = offset as u8;
+    for offset in loop_context.breaks_to_patch {
+      self.patch_jump(offset);
     }
+
+    if !loop_context.continues_to_patch.is_empty() {
+      self.error_at_current("Loop has an unresolved continue target.");
+      for offset in loop_context.continues_to_patch {
+        self.patch_jump(offset);
+      }
+    }
+  }
+
+  fn emit_loop(&mut self, loop_start: usize, loop_span: Span) {
+    // The VM applies the offset from the byte after the three-byte instruction.
+    let offset: usize = self.current_bytecode_offset() + 3 - loop_start;
+    if offset > u16::MAX as usize {
+      self.error_from_span(loop_span, "Loop body too large.");
+    }
+
+    self.emit_op(OpCode::Loop);
+    self.emit_op_u16(offset as u16);
+  }
+
+  fn emit_loop_scope_pops(&mut self, scope_depth: usize) {
+    let pop_count = self
+      .current_compiler()
+      .locals
+      .iter()
+      .rev()
+      .take_while(|local| local.depth > scope_depth as isize)
+      .count();
+
+    for _ in 0..pop_count {
+      self.emit_op(OpCode::Pop);
+    }
+  }
+
+  fn is_in_current_compiler_loop(&self) -> bool {
+    self
+      .loops
+      .last()
+      .is_some_and(|loop_context| loop_context.compiler_depth == self.compilers.len())
   }
 
   // ------------------------------ Compiling / Parsing ---------------------------------
@@ -950,6 +1012,7 @@ impl<'a> Parser<'a> {
 
   fn block(&mut self) {
     self.next(); // Consume '{'
+    self.begin_scope();
     loop {
       self.skip_whitespace();
       if self.is_at_end() || self.check(TokenKind::RightSquigglyBracket) {
@@ -957,6 +1020,7 @@ impl<'a> Parser<'a> {
       }
       self.declaration();
     }
+    self.end_scope();
     self.consume(TokenKind::RightSquigglyBracket, "Expect '}' after a block.");
   }
 
@@ -1022,6 +1086,7 @@ impl<'a> Parser<'a> {
     self.expression(true); // Consume value
     self.emit_op(OpCode::Setpin);
     self.global_state.needs_arduino = true;
+    self.check_consuming(TokenKind::PointComma);
   }
 
   fn delay_statement(&mut self) {
@@ -1045,6 +1110,7 @@ impl<'a> Parser<'a> {
       }
     };
     self.emit_op(delay_op);
+    self.check_consuming(TokenKind::PointComma);
   }
 
   fn print_statement(&mut self) {
@@ -1077,23 +1143,268 @@ impl<'a> Parser<'a> {
     self.patch_jump(else_jmp); // Jump here to skip else if true
   }
 
+  fn switch_statement(&mut self) {
+    self.next(); // Consume 'switch'
+    self.expression(true); // Parse switch value
+
+    self.consume(TokenKind::LeftSquigglyBracket, "Expected '{' after switch value.");
+
+    // Consume cases and emit if / else statements
+    let mut exit_jumps: Vec<usize> = Vec::new();
+
+    loop {
+      self.skip_whitespace();
+      if self.check(TokenKind::Default) {
+        break;
+      }
+      self.consume(TokenKind::Case, "Expected 'case' inside switch block.");
+
+      // The value to match to gets compared to the switch value
+      self.expression(false);
+      self.emit_op(OpCode::Case);
+      // If this is not it, jump to the next case.
+      let else_jmp: usize = self.emit_jump(OpCode::JumpIfFalse);
+      self.emit_op(OpCode::Pop); // Pop if if branch
+
+      self.consume(TokenKind::Colon, "Expected ':' after 'case'.");
+      self.statement(false); // Parse this case's statement
+
+      // Register exitJump offset to be patched
+      exit_jumps.push(self.emit_jump(OpCode::Jump));
+
+      // Patch jump over this case's statement block to next case OpCode
+      self.patch_jump(else_jmp);
+      self.emit_op(OpCode::Pop); // Pop in else branch
+
+      self.skip_whitespace();
+      if self.is_at_end() {
+        self.error_at_previous("Expected '}' after switch cases.");
+        return;
+      }
+
+      if self.check_consuming(TokenKind::RightSquigglyBracket) {
+        break;
+      }
+    }
+
+    // Potentially parse a default statement
+    if self.check_consuming(TokenKind::Default) {
+      self.consume(TokenKind::Colon, "Expect ':' after 'default'.");
+      self.statement(false);
+      self.consume(TokenKind::RightSquigglyBracket, "Expect '}' after default case.");
+    }
+
+    // Patch exit jumps before default case, so they automatically go to default / end
+    for offset in exit_jumps {
+      self.patch_jump(offset);
+    }
+
+    // Pop switch value
+    self.emit_op(OpCode::Pop);
+  }
+
+  fn loop_statement(&mut self) {
+    let loop_span: Span = self.next().unwrap().into();
+    let loop_start: usize = self.current_bytecode_offset();
+
+    self.enter_loop(Some(loop_start));
+    self.statement(true);
+    self.emit_loop(loop_start, loop_span);
+    self.exit_loop();
+  }
+
+  fn while_statement(&mut self) {
+    let loop_span: Span = self.next().unwrap().into();
+    let loop_start: usize = self.current_bytecode_offset();
+
+    self.enter_loop(Some(loop_start));
+    // It must be certain that define var can be ran repeatedly wihtout negative effects
+    self.expression(true);
+
+    let exit_jump: usize = self.emit_jump(OpCode::JumpIfFalse);
+    self.emit_op(OpCode::Pop); // Pop if branch
+
+    self.statement(false); // While block might not run
+    self.emit_loop(loop_start, loop_span);
+
+    self.patch_jump(exit_jump);
+    self.emit_op(OpCode::Pop); // Pop else branch
+
+    self.exit_loop();
+  }
+
+  fn do_while_statement(&mut self) {
+    let loop_span: Span = self.next().unwrap().into();
+    let loop_start: usize = self.current_bytecode_offset();
+
+    self.enter_loop(None);
+
+    self.statement(true); // Will always run
+
+    self.consume(TokenKind::While, "Expect 'while' after do block.");
+    self.set_continue_target(self.current_bytecode_offset());
+
+    // It must be certain that define var can be ran repeatedly wihtout negative effects
+    self.expression(true);
+
+    let exit_jump: usize = self.emit_jump(OpCode::JumpIfFalse);
+    self.emit_op(OpCode::Pop); // Pop if branch
+    self.emit_loop(loop_start, loop_span); // Loop around if while cond == true
+
+    self.patch_jump(exit_jump);
+    self.emit_op(OpCode::Pop); // Pop else branch
+
+    self.exit_loop();
+  }
+
+  fn for_statement(&mut self) {
+    let loop_span: Span = self.next().unwrap().into();
+
+    self.begin_scope();
+
+    self.consume(TokenKind::LeftRoundBracket, "Expected '(' after 'for'.");
+
+    // Initialiser // for (<-here
+    self.skip_whitespace();
+    if !self.check_consuming(TokenKind::PointComma) {
+      self.expression(true);
+      self.emit_op(OpCode::Pop);
+      self.consume(TokenKind::PointComma, "Epected ';' after initialiser.");
+    }
+
+    // Loop condition // for ( a = 0 ; <-here
+    let mut loop_start: usize = self.current_bytecode_offset();
+    let mut exit_jump: isize = -1;
+
+    self.skip_whitespace();
+    if !self.check_consuming(TokenKind::PointComma) {
+      // This can make a var, since it's a new scope and always runs
+      self.expression(true);
+
+      // Jump out of the loop if the condition is false.
+      exit_jump = self.emit_jump(OpCode::JumpIfFalse) as isize;
+      self.emit_op(OpCode::Pop);
+
+      self.consume(TokenKind::PointComma, "Expect ';' after for condition.");
+    }
+
+    // Increment // for ( a = 0; a < 10 ; <-here
+    self.skip_whitespace();
+    if !self.check_consuming(TokenKind::RightRoundBracket) {
+      // We first jump over the increment to run the for body first, then once it returns, instead of going
+      // To loop_start (the for condition), we first jump to this increment and then afterwards loop back to
+      // the condition.
+      let body_jump: usize = self.emit_jump(OpCode::Jump);
+      let increment_start: usize = self.current_bytecode_offset();
+
+      self.expression(false); // May not always run
+      self.emit_op(OpCode::Pop);
+
+      self.emit_loop(loop_start, loop_span);
+      loop_start = increment_start;
+      self.patch_jump(body_jump);
+
+      self.consume(TokenKind::RightRoundBracket, "Expect ')' after for clauses.");
+    }
+
+    self.enter_loop(Some(loop_start));
+
+    self.statement(false); // Might not always run
+
+    self.emit_loop(loop_start, loop_span);
+
+    if exit_jump != -1 {
+      self.patch_jump(exit_jump as usize);
+      self.emit_op(OpCode::Pop); // Pop condition else branch
+    }
+
+    self.exit_loop();
+    self.end_scope();
+  }
+
+  fn break_statement(&mut self) {
+    let break_span: Span = self.next().unwrap().into();
+    if !self.is_in_current_compiler_loop() {
+      self.error_from_span(break_span, "Cannot break outside of a loop.");
+      return;
+    }
+
+    let scope_depth = self.loops.last().unwrap().scope_depth;
+    self.emit_loop_scope_pops(scope_depth);
+
+    let offset = self.emit_jump(OpCode::Jump);
+    self.loops.last_mut().unwrap().breaks_to_patch.push(offset);
+  }
+
+  fn continue_statement(&mut self) {
+    let continue_span: Span = self.next().unwrap().into();
+    if !self.is_in_current_compiler_loop() {
+      self.error_from_span(continue_span, "Cannot continue outside of a loop.");
+      return;
+    }
+
+    let (scope_depth, continue_target) = {
+      let loop_context = self.loops.last().unwrap();
+      (loop_context.scope_depth, loop_context.continue_target)
+    };
+    self.emit_loop_scope_pops(scope_depth);
+
+    if let Some(continue_target) = continue_target {
+      self.emit_loop(continue_target, continue_span);
+    } else {
+      let offset = self.emit_jump(OpCode::Jump);
+      self.loops.last_mut().unwrap().continues_to_patch.push(offset);
+    }
+  }
+
+  fn return_statement(&mut self) {
+    self.next(); // Consume 'return' token
+    if self.peek().is_none_or(|t| t.is_statement_token()) {
+      self.emit_return(); // Return if 
+    } else {
+      self.expression(false);
+      self.emit_op(OpCode::Return);
+    }
+  }
+
   fn statement(&mut self, can_declare: bool) {
     self.skip_whitespace();
-
     let Some(token) = self.peek() else {
       return;
     };
 
-    // match on peek
     match token.kind {
-      TokenKind::If => self.if_statement(),
+      TokenKind::Setpin => self.set_pin_statement(),
+      TokenKind::Delay => self.delay_statement(),
       TokenKind::Print => self.print_statement(),
+      TokenKind::If => self.if_statement(),
+      TokenKind::Switch => self.switch_statement(),
+      TokenKind::Loop => self.loop_statement(),
+      TokenKind::While => self.while_statement(),
+      TokenKind::Do => self.do_while_statement(),
+      TokenKind::For => self.for_statement(),
+      TokenKind::Break => self.break_statement(),
+      TokenKind::Continue => self.continue_statement(),
+      TokenKind::Return => self.return_statement(),
+      TokenKind::LeftSquigglyBracket => self.block(),
+      TokenKind::PointComma => self.error_at_current("Expected statement, but got ';'."),
       _ => self.expression_statement(can_declare),
     }
   }
 
   fn declaration(&mut self) {
-    self.statement(true);
+    self.skip_whitespace();
+    if self.is_at_end() {
+      return;
+    }
+    let Some(token) = self.peek() else {
+      return;
+    };
+
+    match token.kind {
+      TokenKind::Function => self.function_declaration(),
+      _ => self.statement(true),
+    }
   }
 
   fn synchronize(&mut self) {

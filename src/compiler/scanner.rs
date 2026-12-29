@@ -664,9 +664,21 @@ mod tests {
   use std::assert_eq;
 
   use super::Scanner;
-  use crate::compiler::{scanner::*, token::TokenKind};
+  use crate::{
+    cmd_line_flags::{CmdFlags, CompilerMode},
+    compiler::{scanner::*, token::TokenKind},
+  };
 
   fn scan_test(source: &str) -> ScanOutput {
+    let _ = CMD_FLAGS.set(CmdFlags {
+      debug_parser: false,
+      debug_scanner: false,
+      debug_vm: false,
+      lsp_mode: false,
+      path: None,
+      com_port: None,
+      mode: CompilerMode::Lex,
+    });
     let mut state: GlobalState = GlobalState::new();
     let scanner: Scanner<'_, '_> = Scanner::new(&mut state, source);
     scanner.scan()

@@ -8,7 +8,6 @@ use std::{env, fs, process::ExitCode};
 
 use crate::cmd_line_flags::*;
 use crate::compiler::compiler::compile;
-use crate::compiler::scanner::{ScanOutput, Scanner};
 use crate::compiler::vm::VM;
 use crate::error_handling::{ArduintErr, ErrorKind, exit_with_error, print_cli_errors};
 use crate::lsp::start_lsp;

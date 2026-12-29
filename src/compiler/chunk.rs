@@ -1,8 +1,5 @@
 use num_enum::{IntoPrimitive, TryFromPrimitive};
-use std::{
-  fmt::{Display, Error, Write},
-  todo, u32, writeln,
-};
+use std::{fmt::Write, u32, writeln};
 
 use crate::compiler::object::Interner;
 
@@ -91,9 +88,9 @@ fn constant_instruction(
   offset: usize,
 ) -> usize {
   let constant = if is16b {
-    let constL = chunk.bytecode[offset + 1];
-    let constH = chunk.bytecode[offset + 2];
-    ((constL as usize) << 8) | (constH as usize)
+    let const_l = chunk.bytecode[offset + 1];
+    let const_h = chunk.bytecode[offset + 2];
+    ((const_l as usize) << 8) | (const_h as usize)
   } else {
     chunk.bytecode[offset + 1] as usize
   };

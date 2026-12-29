@@ -1,2 +1,4 @@
 // This is a comment
-if true then print "hi" else print "ho"
+for(1; 1 < 2; 1 + 1) {
+  print "hi"
+}

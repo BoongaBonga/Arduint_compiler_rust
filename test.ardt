@@ -1,5 +1,6 @@
-function add(a, b) {
-  print a + b;
+a = 0
+{
+  a = 1
 }
-print add
-add(1 * (2 + 3), 4)
+
+// IMPORTANT!!! when doing vm's DefineGlobal, DO. NOT. POP!!! pop instruction will be emitted by parser

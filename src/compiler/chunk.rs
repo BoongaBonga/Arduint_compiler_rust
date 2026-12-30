@@ -17,9 +17,9 @@ pub enum OpCode {
   Push1,        // Pushes 1 on the stack
   Null,         // Pushes null on the stack
   Clone,        // Duplicates the value on top of the stack
-  DefineGlobal, // Define a global (constant index u8)
+  DefineGlobal, // Define a global (constant index u8) (nopop)
   GetGlobal,    // Push global val on stack (u8)
-  SetGlobal,    // Set a global (u8)
+  SetGlobal,    // Set a global (u8) (nopop)
   GetLocal,     // Push a local value (offset u8) on the stack
   SetLocal,     // Set a value to a local with index u8 (nopop)
   Print,        // Print stacktop wo popping to console
@@ -237,6 +237,20 @@ impl Chunk {
 
   pub fn write_constant(&mut self, constant: Value) -> usize {
     self.constants.push(constant);
-    self.constants.len()
+    self.constants.len() - 1
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::Chunk;
+  use crate::compiler::value::Value;
+
+  #[test]
+  fn write_constant_returns_zero_based_index() {
+    let mut chunk = Chunk::new();
+
+    assert_eq!(chunk.write_constant(Value::Null), 0);
+    assert_eq!(chunk.write_constant(Value::Null), 1);
   }
 }

@@ -177,7 +177,7 @@ impl Chunk {
         OpCode::SetLocal => byte_instruction(&mut s, "OP_SET_LOCAL", self, offset),
 
         OpCode::Print => simple_instruction(&mut s, "OP_PRINT", offset),
-        OpCode::Call => simple_instruction(&mut s, "OP_CALL", offset),
+        OpCode::Call => byte_instruction(&mut s, "OP_CALL", self, offset),
 
         OpCode::Jump => jump_instruction(&mut s, "OP_JUMP", 1, self, offset),
         OpCode::JumpIfFalse => jump_instruction(&mut s, "OP_JUMP_IF_FALSE", 1, self, offset),

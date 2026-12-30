@@ -1,10 +1,7 @@
 use crate::compiler::object::Interner;
 
-use super::{
-  chunk::Chunk,
-  object::{ObjFunction, ObjNative, Symbol},
-};
-use std::{fmt::Display, format, rc::Rc};
+use super::object::{ObjFunction, ObjNative, Symbol};
+use std::{format, rc::Rc};
 
 #[derive(Debug, Clone)]
 pub enum Value {

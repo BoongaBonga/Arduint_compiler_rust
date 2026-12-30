@@ -1,24 +1,15 @@
-use std::{
-  collections::{HashMap, HashSet},
-  panic, println,
-  rc::Rc,
-  sync::Mutex,
-  todo, unreachable,
-};
-
-use tower_lsp::jsonrpc::IntoResponse;
+use std::{println, rc::Rc, unreachable};
 
 use crate::{
   cmd_line_flags::CMD_FLAGS,
   compiler::{
     chunk::{Chunk, OpCode},
-    scanner::Scanner,
     vm::GlobalState,
   },
   error_handling::{ArduintErr, ErrorKind, Span},
 };
 
-use super::{object::*, token::*, value::Value, vm::VM};
+use super::{object::*, token::*, value::Value};
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,13 +41,14 @@ impl TryFrom<u8> for Precedence {
       3 => Ok(Self::AND),
       4 => Ok(Self::EQUALITY),
       5 => Ok(Self::COMPARISON),
-      6 => Ok(Self::TERM),
-      7 => Ok(Self::FACTOR),
-      8 => Ok(Self::UNARY),
-      9 => Ok(Self::POWER),
-      10 => Ok(Self::POSTFIX),
-      11 => Ok(Self::CALL),
-      12 => Ok(Self::PRIMARY),
+      6 => Ok(Self::BITWISE),
+      7 => Ok(Self::TERM),
+      8 => Ok(Self::FACTOR),
+      9 => Ok(Self::UNARY),
+      10 => Ok(Self::POWER),
+      11 => Ok(Self::POSTFIX),
+      12 => Ok(Self::CALL),
+      13 => Ok(Self::PRIMARY),
       _ => Err(()),
     }
   }
@@ -70,7 +62,114 @@ impl TryFrom<Precedence> for u8 {
   }
 }
 
-type ParseFn<'a> = fn(&mut Parser<'a>, can_assign: bool);
+#[cfg(test)]
+mod tests {
+  use super::{Parser, Precedence};
+  use crate::compiler::{
+    chunk::OpCode,
+    token::{Token, TokenKind},
+    vm::GlobalState,
+  };
+
+  #[test]
+  fn precedence_conversion_matches_discriminants() {
+    let precedences = [
+      Precedence::NONE,
+      Precedence::ASSIGNMENT,
+      Precedence::OR,
+      Precedence::AND,
+      Precedence::EQUALITY,
+      Precedence::COMPARISON,
+      Precedence::BITWISE,
+      Precedence::TERM,
+      Precedence::FACTOR,
+      Precedence::UNARY,
+      Precedence::POWER,
+      Precedence::POSTFIX,
+      Precedence::CALL,
+      Precedence::PRIMARY,
+    ];
+
+    for (value, precedence) in precedences.into_iter().enumerate() {
+      assert_eq!(Precedence::try_from(value as u8), Ok(precedence));
+      assert_eq!(u8::try_from(precedence), Ok(value as u8));
+    }
+  }
+
+  #[test]
+  fn parses_call_arguments_as_infix_expression() {
+    let mut state = GlobalState::new();
+    let function_name = state.interner.intern("f");
+    let one = state.interner.intern("1");
+    let two = state.interner.intern("2");
+    let tokens = [
+      (TokenKind::Identifier, function_name),
+      (TokenKind::LeftRoundBracket, function_name),
+      (TokenKind::Number, one),
+      (TokenKind::Comma, one),
+      (TokenKind::Number, two),
+      (TokenKind::RightRoundBracket, function_name),
+    ]
+    .into_iter()
+    .map(|(kind, lexeme)| Token { kind, lexeme, line: 0, col: 0, length: 1 })
+    .collect();
+    let mut parser = Parser::new(&mut state, tokens);
+
+    parser.parse_precedence(Precedence::ASSIGNMENT, false);
+
+    assert_eq!(parser.index, parser.tokens.len());
+    assert_eq!(
+      parser.current_chunk().bytecode[parser.current_chunk().bytecode.len() - 2..],
+      [OpCode::Call as u8, 2]
+    );
+    assert!(!parser.had_error);
+  }
+
+  #[test]
+  fn does_not_consume_next_identifier_as_missing_infix_operator() {
+    let mut state = GlobalState::new();
+    let printed_name = state.interner.intern("printed");
+    let function_name = state.interner.intern("add");
+    let one = state.interner.intern("1");
+    let two = state.interner.intern("2");
+    let three = state.interner.intern("3");
+    let four = state.interner.intern("4");
+    let tokens = [
+      (TokenKind::Identifier, printed_name),
+      (TokenKind::Newline, printed_name),
+      (TokenKind::Identifier, function_name),
+      (TokenKind::LeftRoundBracket, function_name),
+      (TokenKind::Number, one),
+      (TokenKind::Star, one),
+      (TokenKind::LeftRoundBracket, one),
+      (TokenKind::Number, two),
+      (TokenKind::Plus, two),
+      (TokenKind::Number, three),
+      (TokenKind::RightRoundBracket, three),
+      (TokenKind::Comma, three),
+      (TokenKind::Number, four),
+      (TokenKind::RightRoundBracket, four),
+    ]
+    .into_iter()
+    .map(|(kind, lexeme)| Token { kind, lexeme, line: 0, col: 0, length: 1 })
+    .collect();
+    let mut parser = Parser::new(&mut state, tokens);
+
+    parser.parse_precedence(Precedence::ASSIGNMENT, false);
+    assert_eq!(parser.peek().map(|token| token.kind), Some(TokenKind::Identifier));
+
+    parser.parse_precedence(Precedence::ASSIGNMENT, false);
+
+    assert_eq!(parser.index, parser.tokens.len());
+    assert_eq!(
+      &parser.current_chunk().bytecode[parser.current_chunk().bytecode.len() - 2..],
+      &[OpCode::Call as u8, 2]
+    );
+    assert!(!parser.had_error);
+  }
+}
+
+type ParseFn<'a> = fn(&mut Parser<'a>, can_declare: bool, can_assign: bool);
 
 struct ParseRule<'a> {
   prefix: Option<ParseFn<'a>>,
@@ -89,25 +188,15 @@ impl<'a> ParseRule<'a> {
   }
 }
 
-enum AtomType {
-  Name,
-  Value,
-}
-
-enum Position {
-  Prefix,
-  Infix,
-  Postfix,
-}
-
-enum ReturnSide {
-  LHS,
-  RHS,
-}
-
 pub struct Local {
   pub name: Symbol,
   pub depth: isize,
+}
+
+enum LocalResolution {
+  NotFound,
+  Found(usize),
+  Initializing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,9 +233,9 @@ pub struct Parser<'a> {
 
   pub had_error: bool, // Global indicator of whether an error has been encountered
   panic_mode: bool,    // Local indicator of errors (gets synced after a statement)
-  is_in_loop: bool,
 
   global_state: &'a mut GlobalState,
+  unresolved_globals: Vec<(Symbol, Span)>,
 
   compilers: Vec<Compiler>,
   errors: Vec<ArduintErr>,
@@ -160,11 +249,11 @@ impl Compiler {
   }
 
   /// Adds a local to the current compiler's locals
-  fn add_local(&mut self, symbol: Symbol, name: &Token) -> Result<(), ArduintErr> {
+  fn add_local(&mut self, symbol: Symbol, name_span: Span) -> Result<(), ArduintErr> {
     if self.locals.len() == u8::MAX as usize {
       return Err(ArduintErr {
         kind: ErrorKind::Compile,
-        span: Some(name.into()),
+        span: Some(name_span),
         message: "Too many locals in one block.".into(),
       });
     }
@@ -185,7 +274,7 @@ impl<'a> Parser<'a> {
       loops: Vec::new(),
       had_error: false,
       panic_mode: false,
-      is_in_loop: false,
+      unresolved_globals: Vec::new(),
       global_state: state,
       compilers: vec![compiler],
       errors: Vec::new(),
@@ -260,8 +349,12 @@ impl<'a> Parser<'a> {
 
     // Print generated chunk once finished if in debug mode
     if CMD_FLAGS.get().unwrap().debug_parser {
+      let function_sym: Symbol = self.compilers.last().unwrap().function.name;
+      let name: &str = self.global_state.interner.resolve(function_sym);
+
       println!(
-        "\n{}\n",
+        "==== {} ====\n{}",
+        if name == "" { "script" } else { name },
         self.compilers.last().unwrap().function.chunk.print(&self.global_state.interner)
       );
     }
@@ -464,14 +557,6 @@ impl<'a> Parser<'a> {
     }
   }
 
-  fn match_assignment_token(&mut self) -> bool {
-    let is_assignment = self.peek().is_some_and(|t| t.is_assignment_token());
-    if is_assignment {
-      self.next();
-    }
-    is_assignment
-  }
-
   fn begin_scope(&mut self) {
     self.compilers.last_mut().unwrap().scope_depth += 1;
   }
@@ -574,33 +659,29 @@ impl<'a> Parser<'a> {
 
   // ------------------------------ Compiling / Parsing ---------------------------------
 
-  /// Hands back the index it which the local with the given name is stored. If it isn't stored already, returns -1.
-  fn resolve_local(&mut self, name: &Token) -> isize {
-    let mut error: bool = false;
+  /// Finds a local by name, reporting attempts to read it before initialization.
+  fn resolve_local(&mut self, name: Symbol, name_span: Span) -> LocalResolution {
     // Loop through locals, checking if this name is already present
     for (i, local) in self.current_compiler().locals.iter().enumerate().rev() {
-      if name.lexeme == local.name {
+      if name == local.name {
         // If it is, also check if this is in the identifier's initialisation.
         if local.depth == -1 {
-          error = true;
-          break;
+          self.error_from_span(name_span, "Can't read local variable in its own initializer.");
+          return LocalResolution::Initializing;
         }
-        return i as isize;
+        return LocalResolution::Found(i);
       }
     }
-    if error {
-      self.error_from_token(name, "Can't read local variable in it's own initialiser.");
-    }
-    -1 // Not found
+    LocalResolution::NotFound
   }
 
   /// Returns whether or not this global exists already. (whether or not it's declared already)
-  fn global_exists(&mut self, name: &Token) -> bool {
-    self.global_state.globals.contains(&name.lexeme)
-      || self.global_state.declared_globals.contains(&name.lexeme)
+  fn global_exists(&mut self, name: &Symbol) -> bool {
+    self.global_state.globals.contains(name) || self.global_state.declared_globals.contains(name)
   }
 
   /// Returns a constant table index from an identifier token.
+  // TODO: optimize anti-duplication using hashmaps
   fn identifier_constant(&mut self, name: Symbol) -> usize {
     let chunk: &mut Chunk = self.current_chunk_mut();
 
@@ -615,135 +696,60 @@ impl<'a> Parser<'a> {
   }
 
   /// Declare a new (local) variable. If in global scope, returns immediately.
-  /// Must have consumed name token before calling this function!
-  fn declare_variable(&mut self) {
-    if self.current_compiler().scope_depth == 0 {
-      return;
-    }
-
-    let Some(name) = self.index.checked_sub(1).and_then(|index| self.tokens.get(index)) else {
-      self.default_error("Cannot declare a local variable without a name token.");
-      return;
-    };
-
-    // Check if there's already a variable with this name?
-
-    let result = self.compilers.last_mut().unwrap().add_local(name.lexeme, name);
+  fn declare_local(&mut self, name: Symbol, name_span: Span) -> Option<usize> {
+    // TODO: Check if there's already a variable with this name ?
+    let result: Result<(), ArduintErr> =
+      self.compilers.last_mut().unwrap().add_local(name, name_span);
     if let Err(error) = result {
       self.error_state();
       self.errors.push(error);
+      None
+    } else {
+      Some(self.current_compiler().locals.len() - 1)
     }
   }
 
   /// Creates a new variable (global or local) and returns it's index in the constant table or the local vec.
-  fn parse_variable(&mut self) -> usize {
-    self.declare_variable();
-
-    let compiler = self.current_compiler();
-
-    // If we're in local scope, return the newly created local from declare_variable()
-    if compiler.scope_depth > 0 {
-      compiler.locals.len() - 1
-    } else {
-      // Otherwise, return a new global constant
-      let Some(name) = self.index.checked_sub(1).and_then(|index| self.tokens.get(index)) else {
-        panic!("Cannot call parse_variable without token in front.");
-      };
-
-      self.identifier_constant(name.lexeme)
-    }
+  fn declare_global(&mut self, name: Symbol) -> usize {
+    self.global_state.declared_globals.insert(name);
+    self.identifier_constant(name)
   }
 
   /// Mark the local in <slot> as initialised.
-  fn mark_local_initialised(&mut self, slot: usize) {
+  fn mark_local_slot_initialised(&mut self, slot: usize) {
     // Globals can be accessed without being initialised
-    let c = self.current_compiler_mut();
-    if c.scope_depth == 0 {
-      return;
-    }
+    let c: &mut Compiler = self.current_compiler_mut();
     c.locals[slot].depth = c.scope_depth as isize;
   }
 
-  /// Mark the last pushed local initialised.
-  fn mark_initialised(&mut self) {
-    self.mark_local_initialised(self.current_compiler().locals.len());
-  }
-
-  fn define_variable(&mut self, global: u8) {
-    if self.current_compiler().scope_depth > 0 {
-      self.mark_initialised();
-    } else {
-      self.emit_op(OpCode::DefineGlobal);
-      self.emit_op_u8(global);
+  /// Checks for unresolved variables and shows errors there.
+  fn check_unresolved_variables(&mut self) {
+    for (name, span) in self.unresolved_globals.clone() {
+      if !self.global_exists(&name) {
+        self.error_from_span(
+          span,
+          &format!("Unknown variable: '{}'.", self.global_state.interner.resolve(name)),
+        );
+      }
     }
-  }
-
-  /**
-   * Handles variable access and assignment, supporting both local and global
-   * variables.
-   *
-   * Logic:
-   *   - If a local variable with the given name exists, use it for get/set
-   * operations.
-   *   - If not, and the variable is being assigned (e.g., via '='), declare a new
-   * local or global variable depending on scope and permissions.
-   *   - If not assigned and the variable does not exist, assume it's a global and
-   * register it.
-   *   - Handles prefix and postfix increment/decrement, as well as compound
-   * assignments (e.g., +=, -=).
-   *
-   * Parameters:
-   *   - parser: The parser context.
-   *   - name: The token representing the variable name.
-   *   - canAssign: Whether assignment is allowed in this context.
-   *   - canDeclareVar: Whether new variable declarations are allowed in this
-   * context.
-   * Returns: whether the result can be popped
-   */
-  fn named_variable(&mut self, name: &Token, can_declare: bool) -> bool {
-    let mut get_op: OpCode;
-    let mut set_op: OpCode;
-
-    let arg = self.resolve_local(name);
-    let is_local_initialisation: bool = false;
-    let can_pop_result: bool = false;
-
-    // 1) Local exists -> that local
-    // 2) assignment -> new local / global
-    // 3) else -> Assume it's a global
-    todo!();
-  }
-
-  /// @brief Parses an identifier (and any ++/+=/= exprs next to it)
-  /// @param parser parser
-  /// @param name name of the identifier
-  /// @param canAssign whether assignment is allowed in the current context
-  /// @param canDeclareVar whether a new variable can be made in the current
-  /// context
-  /// @return whether the result can be popped
-  fn identifier(&mut self, name: &Token, can_declare: bool) -> bool {
-    if name.kind != TokenKind::Identifier {
-      self.error_from_token(name, "Expected a variable.");
-      return false;
-    }
-
-    self.named_variable(name, can_declare)
   }
 
   fn argument_list(&mut self) -> u8 {
     self.skip_whitespace();
-    let mut arg_count = 0;
+    let mut arg_count = 0usize;
+    let mut too_many_arguments = false;
 
     if !self.check(TokenKind::RightRoundBracket) {
       loop {
         self.expression(false);
         self.skip_whitespace();
 
-        if arg_count == 255 {
+        arg_count += 1;
+        if arg_count > u8::MAX as usize && !too_many_arguments {
           self.error_at_current("Can't have more than 255 arguments.");
+          too_many_arguments = true;
         }
 
-        arg_count += 1;
         if !self.check_consuming(TokenKind::Comma) {
           break;
         }
@@ -751,11 +757,11 @@ impl<'a> Parser<'a> {
     }
 
     self.consume(TokenKind::RightRoundBracket, "Expect ')' after argument list.");
-    arg_count
+    arg_count.min(u8::MAX as usize) as u8
   }
 
-  fn call(&mut self) {
-    let arg_count = self.argument_list();
+  fn call(&mut self, _: bool, _: bool) {
+    let arg_count: u8 = self.argument_list();
     self.emit_op_and_u8(OpCode::Call, arg_count);
   }
 
@@ -763,8 +769,16 @@ impl<'a> Parser<'a> {
 
   fn get_rule(kind: TokenKind) -> ParseRule<'a> {
     match kind {
+      TokenKind::Number
+      | TokenKind::False
+      | TokenKind::True
+      | TokenKind::Null
+      | TokenKind::String => ParseRule::new(Some(Parser::value), None, None, Precedence::PRIMARY),
+      TokenKind::Identifier => {
+        ParseRule::new(Some(Parser::identifier_expression), None, None, Precedence::PRIMARY)
+      }
       TokenKind::LeftRoundBracket => {
-        ParseRule::new(Some(Parser::grouping), None, None, Precedence::NONE)
+        ParseRule::new(Some(Parser::grouping), Some(Parser::call), None, Precedence::CALL)
       }
       TokenKind::Not => ParseRule::new(Some(Parser::unary), None, None, Precedence::UNARY),
       TokenKind::Plus => {
@@ -778,11 +792,6 @@ impl<'a> Parser<'a> {
       TokenKind::Power => ParseRule::new(None, Some(Parser::binary), None, Precedence::POWER),
       TokenKind::And => ParseRule::new(None, Some(Parser::binary), None, Precedence::BITWISE),
       TokenKind::Or => ParseRule::new(None, Some(Parser::binary), None, Precedence::BITWISE),
-      TokenKind::Number
-      | TokenKind::False
-      | TokenKind::True
-      | TokenKind::Null
-      | TokenKind::String => ParseRule::new(Some(Parser::value), None, None, Precedence::PRIMARY),
       TokenKind::EqualsEquals => {
         ParseRule::new(None, Some(Parser::binary), None, Precedence::EQUALITY)
       }
@@ -806,7 +815,149 @@ impl<'a> Parser<'a> {
     }
   }
 
-  fn value(&mut self, can_declare: bool) {
+  /// Gets called after the variable identifier has been consumed.
+  fn assignment_expression(&mut self, can_declare: bool) {
+    // Extract name and span
+    let name: &Token = self.previous().unwrap();
+    let (name, name_span) = (name.lexeme, Span::from(name));
+
+    match self.resolve_local(name, name_span) {
+      LocalResolution::Found(local_slot) => {
+        self.next(); // Consume '='
+        self.expression(can_declare);
+        self.emit_op_and_u8(OpCode::SetLocal, local_slot as u8);
+        return;
+      }
+      LocalResolution::Initializing => {
+        self.next(); // Consume '='
+        self.expression(can_declare);
+        return;
+      }
+      LocalResolution::NotFound => {}
+    }
+
+    // If it isn't an already exsting local, check globals
+    if self.global_exists(&name) {
+      // Reuse the global name in the constant table, then load it.
+      let global_index: usize = self.identifier_constant(name);
+      self.next(); // Consume '='
+      self.expression(can_declare);
+      self.emit_op_and_u8(OpCode::SetGlobal, global_index as u8);
+      return;
+    }
+
+    // If it just doesn't exist at all, check if we can declare a new variable
+    if !can_declare {
+      self.next(); // Consume '='
+      self.expression(can_declare);
+      self.error_from_span(name_span, "Not allowed to make new variables here.");
+      return;
+    }
+
+    // Reserve a new local before parsing its initializer so self-reads are diagnosed.
+    let local_slot: Option<usize> = if self.current_compiler().scope_depth > 0 {
+      let Some(slot) = self.declare_local(name, name_span) else {
+        self.next(); // Consume '='
+        self.expression(can_declare);
+        return;
+      };
+      Some(slot)
+    } else {
+      None
+    };
+
+    self.next(); // Consume '='
+    self.expression(can_declare);
+
+    if let Some(slot) = local_slot {
+      self.mark_local_slot_initialised(slot);
+      self.emit_op_and_u8(OpCode::SetLocal, slot as u8);
+      self.emit_op(OpCode::Clone);
+    } else {
+      // Global scope (add name to constant table and set global as declared)
+      let global_index: usize = self.declare_global(name);
+      self.emit_op_and_u8(OpCode::DefineGlobal, global_index as u8);
+      self.emit_op(OpCode::Clone);
+    }
+  }
+
+  /// Gets called after the variable identifier has been consumed.
+  fn in_place_assignment_expression(&mut self) {}
+
+  /// Gets called after the variable identifier has been consumed.
+  fn post_crement_expression(&mut self) {}
+
+  /// Parses a simple variable get expression. (like "1 + a")
+  /// Gets called after the variable identifier has been consumed.
+  fn variable_get_expression(&mut self) {
+    // Extract name and span
+    let name: &Token = self.previous().unwrap();
+    let (name, name_span) = (name.lexeme, Span::from(name));
+
+    // Check if the variable already exists
+
+    // First check locals
+    match self.resolve_local(name, name_span) {
+      LocalResolution::Found(local_slot) => {
+        self.emit_op_and_u8(OpCode::GetLocal, local_slot as u8);
+        return;
+      }
+      LocalResolution::Initializing => return,
+      LocalResolution::NotFound => {}
+    }
+
+    // Secondly check globals
+    // Reuse (or add) the global name in the constant table, then load it.
+    let global_index: usize = self.identifier_constant(name);
+    self.emit_op_and_u8(OpCode::GetGlobal, global_index as u8);
+
+    // If a variable does not exist yet, we assume it's a global waiting to be initialised, but we add it to a
+    // list of unresolved variables to check once we're done with parsing though.
+    if !self.global_exists(&name) {
+      self.unresolved_globals.push((name, name_span));
+    }
+  }
+
+  /// Parses any variable expression. Checks for get, assign, increment, decrement and in-place assignment expressions.
+  fn identifier_expression(&mut self, can_declare: bool, can_assign: bool) {
+    // Check on any tokens following it
+    let Some(current) = self.peek() else {
+      self.variable_get_expression();
+      return;
+    };
+
+    match current.kind {
+      TokenKind::Equals => {
+        if can_assign {
+          self.assignment_expression(can_declare);
+        } else {
+          self.error_at_current("Invalid assignment target.");
+          self.next(); // Consume the '='
+          return;
+        }
+      }
+      TokenKind::MinusEquals
+      | TokenKind::PlusEquals
+      | TokenKind::SlashEquals
+      | TokenKind::StarEquals
+      | TokenKind::PowerEquals
+      | TokenKind::AndEquals
+      | TokenKind::OrEquals
+      | TokenKind::PercentEquals => {
+        if can_assign {
+          self.in_place_assignment_expression();
+        } else {
+          self.error_at_current("Invalid assignment target.");
+          self.next(); // Consume the +=/...
+          return;
+        }
+      }
+      TokenKind::PlusPlus | TokenKind::MinusMinus => self.post_crement_expression(),
+      _ => self.variable_get_expression(),
+    }
+  }
+
+  fn value(&mut self, _: bool, _: bool) {
     let token = self.previous().unwrap();
     let token_span: Span = token.into();
     let token_lexeme = self.global_state.interner.resolve(token.lexeme);
@@ -845,7 +996,7 @@ impl<'a> Parser<'a> {
     self.current_chunk_mut().write_constant(value);
   }
 
-  fn unary(&mut self, can_declare: bool) {
+  fn unary(&mut self, can_declare: bool, _: bool) {
     // Get operator kind and span
     let token: &Token = self.previous().unwrap(); // Token has been checked in expression()
     let (op_kind, op_span) = (token.kind, Span::from(token));
@@ -868,14 +1019,14 @@ impl<'a> Parser<'a> {
     }
   }
 
-  fn grouping(&mut self, can_declare: bool) {
+  fn grouping(&mut self, can_declare: bool, _: bool) {
     self.expression(can_declare);
     self.consume(TokenKind::RightRoundBracket, "Expected a ')' after a grouping.");
   }
 
-  fn binary(&mut self, can_declare: bool) {
+  fn binary(&mut self, can_declare: bool, _: bool) {
     let token: &Token = self.previous().unwrap();
-    let (op_kind, op_span) = (token.kind, Span::from(token));
+    let (op_kind, _) = (token.kind, Span::from(token));
 
     // We get the parse rule of the operator of the infix binary op
     let rule: ParseRule<'_> = Parser::get_rule(op_kind);
@@ -907,7 +1058,7 @@ impl<'a> Parser<'a> {
     }
   }
 
-  fn and(&mut self, can_declare: bool) {
+  fn and(&mut self, can_declare: bool, _: bool) {
     // If false, immediately jump to end. The result of the and will then be the top stack value
     let end_jump: usize = self.emit_jump(OpCode::JumpIfFalse);
 
@@ -918,7 +1069,7 @@ impl<'a> Parser<'a> {
     self.patch_jump(end_jump);
   }
 
-  fn or(&mut self, can_declare: bool) {
+  fn or(&mut self, can_declare: bool, _: bool) {
     // If true, immediately jump to end. The result of the and will then be the top stack value
     let end_jump: usize = self.emit_jump(OpCode::JumpIfTrue);
 
@@ -956,7 +1107,9 @@ impl<'a> Parser<'a> {
       return;
     };
 
-    prefix_rule(self, can_declare);
+    // Check and pass down if assignment is allowed here
+    let can_assign: bool = precedence as u8 <= Precedence::ASSIGNMENT as u8;
+    prefix_rule(self, can_declare, can_assign);
 
     // INFIX ____________________
 
@@ -972,12 +1125,11 @@ impl<'a> Parser<'a> {
         break;
       }
 
+      let Some(infix_rule) = current_rule.infix else {
+        break;
+      };
       self.next();
-
-      match current_rule.infix {
-        None => break,
-        Some(r) => r(self, can_declare),
-      }
+      infix_rule(self, can_declare, can_assign); // can_assign won't be used here
     }
 
     // POSTFIX __________________
@@ -999,7 +1151,7 @@ impl<'a> Parser<'a> {
 
     // If there is a postfix operator, parse it
     self.next();
-    postfix_rule(self, can_declare);
+    postfix_rule(self, can_declare, can_assign);
   }
 
   //---------------------------- Statements -------------------------------
@@ -1040,9 +1192,12 @@ impl<'a> Parser<'a> {
         }
 
         self.consume(TokenKind::Identifier, "Expect parameter name.");
+        let name: &Token = self.previous().unwrap();
+        let (name, name_span) = (name.lexeme, Span::from(name));
 
-        let constant: usize = self.parse_variable();
-        self.define_variable(constant as u8);
+        if let Some(slot) = self.declare_local(name, name_span) {
+          self.mark_local_slot_initialised(slot);
+        }
 
         self.skip_whitespace();
         if !self.check_consuming(TokenKind::Comma) {
@@ -1063,20 +1218,28 @@ impl<'a> Parser<'a> {
   fn function_declaration(&mut self) {
     self.next(); // Consume 'function'
     self.consume(TokenKind::Identifier, "Expected function name after 'function'.");
-    let global: usize = self.parse_variable();
+
+    // Get name
+    let name: &Token = self.previous().unwrap();
+    let (name, name_span) = (name.lexeme, Span::from(name));
 
     if self.current_compiler().scope_depth == 0 {
-      let name: &Token = self.previous().unwrap();
-      self.global_state.declared_globals.insert(name.lexeme);
+      let slot: usize = self.declare_global(name);
+      // Leaves function object on top of the stack
+      self.function(FunctionType::Function);
+      // Store the function (stacktop) inside of our global
+      self.emit_op_and_u8(OpCode::DefineGlobal, slot as u8);
+    } else {
+      let Some(slot) = self.declare_local(name, name_span) else {
+        self.function(FunctionType::Function);
+        self.emit_op(OpCode::Pop);
+        return;
+      };
+      self.mark_local_slot_initialised(slot);
+      // Leaves function object on top of the stack
+      self.function(FunctionType::Function);
+      // The local is already on stack top, where it should be for locals
     }
-
-    // Initialise function so that even local functions can be recursive
-    self.mark_initialised();
-
-    // Leaves function object on top of the stack
-    self.function(FunctionType::Function);
-    // Store the function (stacktop) inside of our global
-    self.define_variable(global as u8);
   }
 
   fn set_pin_statement(&mut self) {
@@ -1449,6 +1612,10 @@ impl<'a> Parser<'a> {
       if self.panic_mode {
         self.synchronize();
       }
+    }
+
+    if !self.unresolved_globals.is_empty() {
+      self.check_unresolved_variables();
     }
 
     let main: ObjFunction = self.end_compiler().expect("Main compiler should exist.");

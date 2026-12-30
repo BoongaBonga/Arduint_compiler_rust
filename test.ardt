@@ -1,4 +1,5 @@
-// This is a comment
-for(1; 1 < 2; 1 + 1) {
-  print "hi"
+function add(a, b) {
+  print a + b;
 }
+print add
+add(1 * (2 + 3), 4)

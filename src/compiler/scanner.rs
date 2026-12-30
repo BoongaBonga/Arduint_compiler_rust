@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, print};
 
 use crate::{
   cmd_line_flags::CMD_FLAGS,
@@ -647,12 +647,14 @@ impl<'a, 'b> Scanner<'a, 'b> {
 
     // Print output perhaps
     if CMD_FLAGS.get().expect("Should initialise flags before compilation.").debug_scanner {
+      print!("\n________ Tokens ________\n");
       for token in &tokens {
         print!("[{}] ", token.print(&self.interner));
         if token.kind == TokenKind::Newline {
           print!("\n");
         }
       }
+      print!("\n________________________\n");
     }
 
     ScanOutput { tokens, errors }

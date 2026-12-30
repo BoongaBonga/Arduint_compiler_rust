@@ -162,6 +162,7 @@ pub enum TokenKind {
   GreaterEquals,
   LessEquals,
   NotEquals,
+
   Equals,
   MinusEquals,
   PlusEquals,
@@ -171,6 +172,7 @@ pub enum TokenKind {
   AndEquals,
   OrEquals,
   PercentEquals,
+
   PlusPlus,
   MinusMinus,
   AndAnd,

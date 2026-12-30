@@ -1,12 +1,10 @@
 use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::{
-  DidSaveTextDocumentParams, InitializeParams, InitializeResult, MessageType, SaveOptions,
-  ServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncOptions,
-  TextDocumentSyncSaveOptions, Url,
+  DidSaveTextDocumentParams, InitializeParams, InitializeResult, SaveOptions, ServerCapabilities,
+  TextDocumentSyncCapability, TextDocumentSyncOptions, TextDocumentSyncSaveOptions, Url,
 };
 use tower_lsp::{Client, LanguageServer, LspService, Server};
 
-use crate::cmd_line_flags::CMD_FLAGS;
 use crate::error_handling::{ArduintErr, ErrorKind, ErrorReporter};
 
 struct Backend {

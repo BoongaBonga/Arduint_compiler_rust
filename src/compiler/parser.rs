@@ -23,9 +23,9 @@ enum Precedence {
   BITWISE,    // & |
   TERM,       // + -
   FACTOR,     // * /
-  UNARY,      // ! - ++ --
+  UNARY,      // ! -
   POWER,      // ^
-  POSTFIX,    // ++ --
+  CREMENT,    // ++ --
   CALL,       // . ()
   PRIMARY,
 }
@@ -46,7 +46,7 @@ impl TryFrom<u8> for Precedence {
       8 => Ok(Self::FACTOR),
       9 => Ok(Self::UNARY),
       10 => Ok(Self::POWER),
-      11 => Ok(Self::POSTFIX),
+      11 => Ok(Self::CREMENT),
       12 => Ok(Self::CALL),
       13 => Ok(Self::PRIMARY),
       _ => Err(()),
@@ -85,7 +85,7 @@ mod tests {
       Precedence::FACTOR,
       Precedence::UNARY,
       Precedence::POWER,
-      Precedence::POSTFIX,
+      Precedence::CREMENT,
       Precedence::CALL,
       Precedence::PRIMARY,
     ];
@@ -166,6 +166,34 @@ mod tests {
       &[OpCode::Call as u8, 2]
     );
     assert!(!parser.had_error);
+  }
+
+  #[test]
+  fn prefix_increment_loads_global_value_once() {
+    let mut state = GlobalState::new();
+    let a = state.interner.intern("a");
+    let zero = state.interner.intern("0");
+    let tokens = [
+      (TokenKind::Identifier, a),
+      (TokenKind::Equals, a),
+      (TokenKind::Number, zero),
+      (TokenKind::Newline, a),
+      (TokenKind::PlusPlus, a),
+      (TokenKind::Identifier, a),
+    ]
+    .into_iter()
+    .map(|(kind, lexeme)| Token { kind, lexeme, line: 0, col: 0, length: 1 })
+    .collect();
+    let mut parser = Parser::new(&mut state, tokens);
+
+    while !parser.is_at_end() {
+      parser.declaration();
+    }
+
+    let bytecode = parser.current_chunk().print(&parser.global_state.interner);
+    assert!(!parser.had_error, "{:?}", parser.errors);
+    assert_eq!(bytecode.matches("OP_GET_GLOBAL").count(), 1, "{bytecode}");
+    assert_eq!(bytecode.matches("OP_SET_GLOBAL").count(), 1, "{bytecode}");
   }
 
   #[test]
@@ -912,6 +940,9 @@ impl<'a> Parser<'a> {
       TokenKind::Identifier => {
         ParseRule::new(Some(Parser::identifier_expression), None, None, Precedence::PRIMARY)
       }
+      TokenKind::PlusPlus | TokenKind::MinusMinus => {
+        ParseRule::new(Some(Parser::pre_crement_expression), None, None, Precedence::CREMENT)
+      }
       TokenKind::LeftRoundBracket => {
         ParseRule::new(Some(Parser::grouping), Some(Parser::call), None, Precedence::CALL)
       }
@@ -1033,6 +1064,57 @@ impl<'a> Parser<'a> {
     self.emit_op_and_u8(set_op, slot);
     // Discard new value, leaving old value
     self.emit_op(OpCode::Pop);
+  }
+
+  fn pre_crement_expression(&mut self, can_declare: bool, _can_assign: bool) {
+    let operator_token: &Token = self.previous().unwrap();
+    let op_kind: OpCode = match operator_token.kind {
+      TokenKind::PlusPlus => OpCode::Add,
+      TokenKind::MinusMinus => OpCode::Subtract,
+      _ => {
+        self.error_at_previous("Can only increment or decrement variables.");
+        return;
+      }
+    };
+
+    // Consume the name and save the beginning point for errors
+    let Some(name_start) = self.peek() else {
+      self.error_at_previous("Expected a variable name after '++'.");
+      return;
+    };
+    let name_start: Span = name_start.into();
+
+    // Parse the identifier with a call expression so ++a.b will be ++(a.b)
+    self.parse_precedence(Precedence::CALL, can_declare);
+
+    // Report an error if it's not a valid assignment
+    let name_token: &Token = self.previous_non_newline().unwrap();
+    if name_token.kind != TokenKind::Identifier {
+      let mut span: Span = name_token.into();
+      span.start_line = name_start.start_line;
+      span.start_col = name_start.start_col;
+
+      self.error_from_span(span, "Invalid assignment target.");
+      return;
+    }
+    let (name, name_span) = (name_token.lexeme, Span::from(name_token));
+
+    let Ok((_, mut set_op, slot, exists)) =
+      self.get_variable_ops(name, name_span, can_declare, false)
+    else {
+      return;
+    };
+
+    // If the variable doesn't exist yet, we assume it's an undefined global and emit set_global's instead.
+    // The check at the end will pick up on this.
+    if !exists {
+      self.unresolved_globals.insert(name, name_span);
+      set_op = OpCode::SetGlobal;
+    }
+
+    // Parsing the operand already loaded its value onto the stack.
+    self.emit_ops(OpCode::Push1, op_kind);
+    self.emit_op_and_u8(set_op, slot);
   }
 
   /// Parses a simple variable get expression. (like "1 + a")

@@ -1,6 +1,5 @@
 a = 0
-{
-  a = 1
-}
 
+a++
+++a
 // IMPORTANT!!! when doing vm's DefineGlobal, DO. NOT. POP!!! pop instruction will be emitted by parser
